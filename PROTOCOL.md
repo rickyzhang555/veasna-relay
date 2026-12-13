@@ -112,7 +112,7 @@ Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is 
 | relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `intro_pending`, `duplicate` (held now, or fetched by its owner within the last 7 days while the relay signs stamps) |
 | client → relay | `{"t":"fetch","mailbox":"…","since_seq":0,"ack":["id",…]}` | Mail after `since_seq` of a mailbox **this session registered**, after deleting the acknowledged ids |
 | client → relay | `{"t":"wait","mailbox":"…","since_seq":0,"wait_ms":25000}` | Like `fetch`, but waits up to 25 s for mail when there is none; answered as soon as mail arrives |
-| relay → client | `{"t":"mail","mailbox":"…","items":[{"seq":…,"envelope":{…},"stamps":[…]}],"next_seq":…}` | Oldest first, at most 200; each fetched envelope gets a `fetched` stamp |
+| relay → client | `{"t":"mail","mailbox":"…","items":[{"seq":…,"envelope":{…},"stamps":[…]}],"next_seq":…}` | Oldest first, at most 200 and at most 768 KiB of envelopes (always at least one; ask again from `next_seq` for the rest); each fetched envelope gets a `fetched` stamp. A client reads a `mail` frame of up to the largest envelope a sender may leave plus 64 KiB |
 | client → relay | `{"t":"stamps","ids":["…"]}` | A sender asking where its mail is |
 | relay → client | `{"t":"stamp_list","stamps":[…]}` | The stamps held for those ids (kept 7 days after the mail is gone) |
 
@@ -123,6 +123,14 @@ Rules and limits (defaults):
   endpoint, 60 a day in all.
 - 300 envelopes an hour per mailbox, 2,000 and 32 MiB held per mailbox, 256 KiB per envelope,
   512 MiB in all, mail kept at most 7 days, 20,000 mailboxes.
+- **Badge holders** hold more: on a relay that keeps the reputation ledger (§ Reputation), a
+  mailbox whose owner has a badge (the newest owner-signed `veasna-honour-v1` certificate the
+  ledger took names any badge, or the owner is an issuer key) holds up to 20,000 envelopes and
+  128 MiB (`badge_max_mail`, `badge_max_mib`), still within the relay's total. The relay
+  checks this itself at each `register`: the certificate was verified against the issuer keys
+  when a client handed it in with `rep_submit`, so no new frame is needed. Storage only: the
+  per-hour, per-pass and request-inbox limits are the same for everyone. A badge taken back
+  takes the larger quota back at the next registration.
 - A registration unused (registered again or fetched) for 30 days is dropped with its mail. On a
   **local assist** relay (`assist = true`, features include `"assist"`), every registration is a
   visitor's and lasts one hour after its last use.

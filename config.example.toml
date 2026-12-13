@@ -59,6 +59,8 @@ http_bind = "[::]:80"
 # max_total_mib = 512
 # mail_ttl_days = 7
 # intro_issuers = []     # other relays (endpoint ids) whose intro tickets count here; ImCloud: n0, n1
+# badge_max_mib = 128     # a badge holder's mailbox (owner-signed badge, checked by [endpoint.reputation]) holds this much
+# badge_max_mail = 20000  # ... and this many envelopes (normal: 32 MiB, 2000); per-hour limits stay the same
 
 # Reputation (veasna-core PROTOCOL.md §2.7): only relays in the signed relay list. Needs the mailbox.
 # [endpoint.reputation]

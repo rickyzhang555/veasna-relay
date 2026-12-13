@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Fix: a mailbox holding large envelopes could never be fetched. A `fetch` answered with up to 200 envelopes however large, a frame of several MiB the relay then refused to send, so the session failed and the owner asked for the same first batch again for ever while new mail was refused as `full`. A `mail` answer now carries at most 768 KiB of envelopes (always at least one); the rest comes with the next fetch.
+
+- Badge holders' mailboxes hold more: with `[endpoint.reputation]`, a mailbox whose owner holds an owner-signed badge certificate (or is an issuer key) holds up to 20,000 envelopes and 128 MiB instead of 2,000 and 32 MiB (`[endpoint.mailbox] badge_max_mail`, `badge_max_mib`). The relay checks the badge itself from the ledger at each registration. Storage only: per-hour and request-inbox limits stay the same for everyone.
+
 - Fix: relays dialled their presence and reputation peers at `…/relay/relay` (iroh adds `/relay` to the URL itself), so peers written as `https://host/relay` never connected. Peer URLs now drop a final `/relay`.
 
 - Presence mesh: debug log lines for lookups forwarded to and received from peer relays (`RUST_LOG=veasna_relay=debug`).

@@ -466,6 +466,13 @@ pub struct MailboxSection {
     /// relays in ImCloud's signed relay list. This relay's own tickets always count.
     #[serde(default)]
     pub intro_issuers: Vec<String>,
+    /// A badge holder's mailbox (an owner-signed badge certificate checked by
+    /// `[endpoint.reputation]`, or an issuer key) holds up to this much mail, in MiB, and this
+    /// many envelopes, instead of 32 MiB and 2000. A safety ceiling: the per-hour limits stay.
+    #[serde(default = "default_badge_mib")]
+    pub badge_max_mib: usize,
+    #[serde(default = "default_badge_mail")]
+    pub badge_max_mail: usize,
 }
 
 impl Default for MailboxSection {
@@ -478,6 +485,8 @@ impl Default for MailboxSection {
             max_total_mib: default_mailbox_total_mib(),
             mail_ttl_days: default_mail_days(),
             intro_issuers: Vec::new(),
+            badge_max_mib: default_badge_mib(),
+            badge_max_mail: default_badge_mail(),
         }
     }
 }
@@ -489,6 +498,8 @@ impl MailboxSection {
             max_mailboxes: self.max_mailboxes.max(1),
             max_total_bytes: self.max_total_mib.max(1).saturating_mul(1024 * 1024),
             mail_ttl_ms: i64::from(self.mail_ttl_days.clamp(1, 30)) * 86_400_000,
+            badge_max_bytes_per_mailbox: self.badge_max_mib.clamp(32, 1024).saturating_mul(1024 * 1024),
+            badge_max_mail_per_mailbox: self.badge_max_mail.clamp(2_000, 200_000),
             ..Default::default()
         }
     }
@@ -504,6 +515,14 @@ fn default_max_mailboxes() -> usize {
 
 fn default_mailbox_total_mib() -> usize {
     512
+}
+
+fn default_badge_mib() -> usize {
+    128
+}
+
+fn default_badge_mail() -> usize {
+    20_000
 }
 
 fn default_mail_days() -> u32 {
