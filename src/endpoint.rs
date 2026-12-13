@@ -576,6 +576,11 @@ impl MailboxService {
         self.presence().online_mailboxes()
     }
 
+    /// Devices online here now (each counted once).
+    pub fn online_devices(&self) -> usize {
+        self.presence().online_devices(now_ms())
+    }
+
     /// A session ended: its devices are no longer online here.
     pub fn session_ended(&self, session: u64) {
         self.presence().withdraw_session(session);

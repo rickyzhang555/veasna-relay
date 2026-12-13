@@ -65,14 +65,18 @@ frames; ImCloud's Mini LAN Agent links the same crate. The protocol is in [PROTO
 Link your own messenger app to the relay you run and see how it's doing:
 
 ```bash
-veasna-relay admin invite --label "My phone"     # docker: docker exec veasna-relay veasna-relay admin invite
+# systemd: run it as the relay's user, with its config
+sudo -u veasna-relay veasna-relay --config /etc/veasna-relay/config.toml admin invite --label "My phone"
+# docker: the container already knows its config
+docker exec veasna-relay veasna-relay admin invite --label "My phone"
 ```
 
-The command prints a link and a QR code. Open it in your app (Settings → Relays → "Link a relay I
-run") within 15 minutes; it works once. Your app's device key becomes an admin and stays one until
+The command prints a link and a QR code. In your app, tap **Add** (next to the pen beside search)
+and paste the link or scan the code within 15 minutes; it works once. The relay's admin page
+shows up in the app's Settings once a relay is linked, and your other devices are linked too. Your app's device key becomes an admin and stays one until
 you run `veasna-relay admin revoke <id>` (see `admin list`) or unlink in the app. Admins see:
 
-- **stats**: uptime, version, connections, traffic, rate limiting, mailbox totals, refusals by
+- **stats**: uptime, version, devices and accounts online now (with the day's and month's peak), connections, traffic, rate limiting, mailbox totals, refusals by
   reason and certificate expiry, with charts for the last day and month;
 - **mail usage per account**: which account (root key) keeps how much mail, how old it is and
   how much of its quota it uses. Never message content, senders or contact passes. Tell your

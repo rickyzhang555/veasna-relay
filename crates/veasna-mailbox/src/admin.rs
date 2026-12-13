@@ -169,6 +169,12 @@ pub struct StatsSample {
     pub over_capacity: u64,
     pub put: u64,
     pub refused: u64,
+    /// Devices online here (the largest seen, in an hour sample). Older relays leave it 0.
+    #[serde(default)]
+    pub online_devices: usize,
+    /// Accounts (mailboxes) with a device online here. Older relays leave it 0.
+    #[serde(default)]
+    pub online_accounts: usize,
 }
 
 /// Which history an admin asks for.

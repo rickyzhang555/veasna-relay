@@ -117,6 +117,11 @@ pub struct MailboxStats {
     #[serde(flatten)]
     pub totals: veasna_mailbox::admin::MailboxTotals,
     pub online: usize,
+    /// Devices online here now (each counted once).
+    pub online_devices: usize,
+    /// The most devices online at once in the last 24 hours and 30 days (minute samples).
+    pub peak_online_devices_day: usize,
+    pub peak_online_devices_month: usize,
     pub put: u64,
     pub fetched: u64,
     /// Refusals by reason (`rate_limited`, `full`, `no_pass`, …).
@@ -188,6 +193,11 @@ impl StatsHub {
         };
         let a = s.access.stats();
         let totals = self.totals();
+        let (online_devices, online_accounts) = s
+            .mailbox
+            .as_ref()
+            .map(|m| (m.online_devices(), m.online_mailboxes()))
+            .unwrap_or_default();
         let (mailboxes, mail, mail_bytes) = s
             .mailbox
             .as_ref()
@@ -214,6 +224,8 @@ impl StatsHub {
             over_capacity: d(totals.over_capacity, r.last.over_capacity),
             put: d(totals.put, r.last.put),
             refused: d(totals.refused, r.last.refused),
+            online_devices,
+            online_accounts,
         };
         r.last = totals;
         push(&mut r.minute, x, DAY_SAMPLES);
@@ -228,6 +240,8 @@ impl StatsHub {
                 acc.connections = acc.connections.max(x.connections);
                 acc.endpoints = acc.endpoints.max(x.endpoints);
                 acc.sessions = acc.sessions.max(x.sessions);
+                acc.online_devices = acc.online_devices.max(x.online_devices);
+                acc.online_accounts = acc.online_accounts.max(x.online_accounts);
                 acc.mailboxes = x.mailboxes;
                 acc.mail = x.mail;
                 acc.mail_bytes = x.mail_bytes;
@@ -290,16 +304,36 @@ impl StatsHub {
             max_sessions,
             peak_connections: peak,
             traffic,
-            mailbox: s.mailbox.as_ref().map(|m| MailboxStats {
-                totals: m.totals(),
-                online: m.online_mailboxes(),
-                put: m.counters.put.load(Ordering::Relaxed),
-                fetched: m.counters.fetched.load(Ordering::Relaxed),
-                refused: m.counters.refused_by_reason(),
-                lookups_rate_limited: m.counters.lookups_rate_limited.load(Ordering::Relaxed),
+            mailbox: s.mailbox.as_ref().map(|m| {
+                let online_devices = m.online_devices();
+                let (day, month) = self.peak_online_devices(online_devices);
+                MailboxStats {
+                    totals: m.totals(),
+                    online: m.online_mailboxes(),
+                    online_devices,
+                    peak_online_devices_day: day,
+                    peak_online_devices_month: month,
+                    put: m.counters.put.load(Ordering::Relaxed),
+                    fetched: m.counters.fetched.load(Ordering::Relaxed),
+                    refused: m.counters.refused_by_reason(),
+                    lookups_rate_limited: m.counters.lookups_rate_limited.load(Ordering::Relaxed),
+                }
             }),
             admin_requests: self.admin_requests.load(Ordering::Relaxed),
         })
+    }
+
+    /// The most devices online at once over the day and month histories, counting `now` too.
+    fn peak_online_devices(&self, now: usize) -> (usize, usize) {
+        let r = self.rings();
+        let day = r.minute.iter().map(|x| x.online_devices).fold(now, usize::max);
+        let month = r
+            .hour
+            .iter()
+            .chain(r.acc.iter())
+            .map(|x| x.online_devices)
+            .fold(day, usize::max);
+        (day, month)
     }
 
     /// Samples every minute until aborted.

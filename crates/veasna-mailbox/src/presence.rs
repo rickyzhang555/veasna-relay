@@ -224,6 +224,17 @@ impl Presence {
     pub fn online_mailboxes(&self) -> usize {
         self.by_tag.len()
     }
+
+    /// Devices online now (each device counted once, whatever mailboxes it announced).
+    pub fn online_devices(&self, now: i64) -> usize {
+        self.by_tag
+            .values()
+            .flatten()
+            .filter(|e| now - e.seen.last_seen_ms <= PRESENCE_TTL_MS)
+            .map(|e| e.seen.device.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +279,21 @@ mod tests {
         );
         p.withdraw_session(8);
         assert_eq!(p.online_mailboxes(), 0);
+    }
+
+    #[test]
+    fn online_devices_count_each_device_once() {
+        let mut p = Presence::new();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        // Device 1 announces two mailboxes, device 2 one.
+        p.announce(&a, &[1; 32], &[2; 32], &[], "", 1, 1_000);
+        p.announce(&b, &[1; 32], &[2; 32], &[], "", 1, 1_000);
+        p.announce(&a, &[3; 32], &[4; 32], &[], "", 2, 1_000);
+        assert_eq!((p.online_devices(1_000), p.online_mailboxes()), (2, 2));
+        // Quiet devices drop out.
+        assert_eq!(p.online_devices(1_000 + PRESENCE_TTL_MS + 1), 0);
+        p.withdraw_session(2);
+        assert_eq!(p.online_devices(1_000), 1);
     }
 
     #[test]

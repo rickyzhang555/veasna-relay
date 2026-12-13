@@ -424,15 +424,17 @@ admin frame, known or not, and to a bad, used or expired code), `invalid`, `not_
 `over_capacity_total`), `list` (endpoint list sources), `sessions`, `max_sessions`,
 `peak_connections`, `traffic` (`bytes_in`, `bytes_out`, `packets_in`, `packets_out`,
 `packets_dropped`, `bytes_rate_limited`, `conns_rate_limited`), `mailbox` (`mailboxes`,
-`max_mailboxes`, `mail`, `bytes`, `max_bytes`, `visitors`, `badged`, `blocked_roots`, `online`,
-`put`, `fetched`, `refused` by reason, `lookups_rate_limited`) and `admin_requests`. Counters
+`max_mailboxes`, `mail`, `bytes`, `max_bytes`, `visitors`, `badged`, `blocked_roots`, `online` (accounts with a device online),
+`online_devices` (devices online now, each counted once), `peak_online_devices_day`,
+`peak_online_devices_month`, `put`, `fetched`, `refused` by reason, `lookups_rate_limited`) and `admin_requests`. Counters
 count since the relay started. A client ignores fields it doesn't know.
 
 **History samples:** `{at_ms, connections, endpoints, sessions, mailboxes, mail, mail_bytes,
-bytes_in, bytes_out, denied, over_capacity, put, refused}`. The counters (`bytes_*`, `denied`,
+bytes_in, bytes_out, denied, over_capacity, put, refused, online_devices, online_accounts}`
+(the last two are 0 from relays older than these fields). The counters (`bytes_*`, `denied`,
 `over_capacity`, `put`, `refused`) are what happened during the sample's interval (a minute or
-an hour). The rest is the value at its end, except `connections`, `endpoints` and `sessions` in
-hour samples, which are the hour's highest. History is kept in memory and starts again when the
+an hour). The rest is the value at its end, except `connections`, `endpoints`, `sessions`, `online_devices` and
+`online_accounts` in hour samples, which are the hour's highest. History is kept in memory and starts again when the
 relay restarts.
 
 **Usage rows:** `{mailbox, root, mail, bytes, oldest_ms, newest_ms, registered_ms, last_seen_ms,

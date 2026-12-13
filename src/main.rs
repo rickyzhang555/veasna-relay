@@ -186,8 +186,10 @@ fn admin(cfg: &Config, c: &AdminCommand) -> Result<()> {
                 print_qr(&link);
             }
             let mins = ((expires - now_ms()).max(0) + 59_999) / 60_000;
-            println!("{link}\n\nOpen this link (or scan the code) in your messenger app: Settings, Relays,");
-            println!("\"Link a relay I run\". It works once and expires in {mins} minutes.");
+            println!(
+                "{link}\n\nIn your messenger app, tap Add (next to the pen beside search) and paste this"
+            );
+            println!("link or scan the code. It works once and expires in {mins} minutes.");
             println!("Admins see stats and each account's mail usage, never message content.");
             Ok(())
         }
