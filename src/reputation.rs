@@ -196,6 +196,12 @@ impl RepService {
         l.level_byte(root)
     }
 
+    /// Whether this identity holds a badge (an owner-signed badge certificate this relay
+    /// checked, or an issuer key): its mailbox gets the badge storage limits.
+    pub fn has_badge(&self, root: &[u8; 32]) -> bool {
+        self.lock().has_badge(&mhex::encode(root))
+    }
+
     /// The highest level among these identities (for the mailbox's limits).
     pub fn level(&self, roots: &[[u8; 32]]) -> Option<u8> {
         let l = self.lock();

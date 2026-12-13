@@ -1024,6 +1024,11 @@ async fn serve_session(
                                 {
                                     let l = rp.on_register(&root);
                                     mb.set_level(mailbox, l);
+                                    // Badge holders' mailboxes hold more (storage only: the
+                                    // per-hour limits stay). The badge is the owner-signed
+                                    // certificate the ledger checked, newest one deciding, so
+                                    // a badge taken back takes the larger quota back too.
+                                    mb.lock().set_badge(mailbox, rp.has_badge(&root));
                                     level = Some(level.map_or(l, |x| x.max(l)));
                                     let device = mhex::decode(&cert)
                                         .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
@@ -1154,7 +1159,11 @@ async fn serve_session(
                 ),
             },
         };
-        write_json(&mut send, &reply, max.max(proto::MAX_FRAME_V2)).await?;
+        // A mail answer may carry one envelope as large as the largest a sender may leave.
+        let reply_max = max
+            .max(proto::MAX_FRAME_V2)
+            .max(veasna_mailbox::envelope_bytes_for(veasna_mailbox::reputation::Level::Honoured) + 64 * 1024);
+        write_json(&mut send, &reply, reply_max).await?;
     }
 }
 

@@ -405,6 +405,13 @@ impl Ledger {
             .fold(0, |a, b| a | b)
     }
 
+    /// Whether a person holds a badge: an owner-signed badge certificate (checked against the
+    /// issuer keys when it was taken, the newest one decides) or an issuer key of their own.
+    pub fn has_badge(&self, root: &str) -> bool {
+        let root = self.canonical(root);
+        self.badges_of(&root) != 0 || hex::decode_array::<32>(&root).is_some_and(|k| self.is_issuer(&k))
+    }
+
     pub fn flagged(&self, root: &str) -> bool {
         self.aliases(root)
             .iter()

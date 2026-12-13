@@ -8,6 +8,11 @@
 //! - A registration not used for [`Limits::idle_expiry_ms`] is dropped with its mail; visitor
 //!   registrations (local assist in a shop) expire after [`Limits::visitor_expiry_ms`].
 //! - Mail is kept at most [`Limits::mail_ttl_ms`], and deleted when the owner acknowledges it.
+//! - A badge holder's mailbox (the holder marks it with [`Mailboxes::set_badge`] after checking
+//!   the owner's badge certificate) holds up to [`Limits::badge_max_mail_per_mailbox`] and
+//!   [`Limits::badge_max_bytes_per_mailbox`] instead; the per-hour and per-day limits stay.
+//! - A fetch returns at most [`Limits::max_fetch_bytes`] of envelopes, so its answer always fits
+//!   in one frame.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -41,6 +46,12 @@ pub struct Limits {
     /// Most mail held for one mailbox, and its bytes.
     pub max_mail_per_mailbox: usize,
     pub max_bytes_per_mailbox: usize,
+    /// The same for a badge holder's mailbox (an owner-signed badge or an issuer key): a higher
+    /// safety ceiling, still under `max_total_bytes`. Rate limits are the same for everyone.
+    pub badge_max_mail_per_mailbox: usize,
+    pub badge_max_bytes_per_mailbox: usize,
+    /// Most envelope bytes one fetch returns (the rest comes with the next fetch).
+    pub max_fetch_bytes: usize,
     /// All mail held, in bytes.
     pub max_total_bytes: usize,
     /// Mail one mailbox may take per hour.
@@ -67,6 +78,9 @@ impl Default for Limits {
             max_envelope_bytes: 256 * 1024,
             max_mail_per_mailbox: 2_000,
             max_bytes_per_mailbox: 32 * 1024 * 1024,
+            badge_max_mail_per_mailbox: 20_000,
+            badge_max_bytes_per_mailbox: 128 * 1024 * 1024,
+            max_fetch_bytes: 768 * 1024,
             max_total_bytes: 512 * 1024 * 1024,
             mailbox_per_hour: 300,
             pass_per_hour: 300,
@@ -226,6 +240,10 @@ pub struct Mailboxes {
     /// a holder that keeps the reputation ledger; it picks each owner's limits.
     #[serde(skip)]
     pub levels: HashMap<String, u8>,
+    /// Mailboxes whose owner holds a badge (mailbox tags), set by the holder after checking the
+    /// owner's badge certificate: they get the badge limits.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    badged: HashSet<String>,
     next_seq: u64,
     total_bytes: usize,
     #[serde(skip)]
@@ -276,6 +294,36 @@ impl Mailboxes {
         self.boxes.get(&tag_hex.trim().to_lowercase())
     }
 
+    /// Marks a mailbox as a badge holder's (or not). The caller checks the badge: an
+    /// owner-signed badge certificate for the mailbox's owner, or an issuer key.
+    pub fn set_badge(&mut self, tag_hex: &str, badge: bool) {
+        let tag = tag_hex.trim().to_lowercase();
+        let changed = if badge {
+            self.badged.insert(tag)
+        } else {
+            self.badged.remove(&tag)
+        };
+        self.dirty |= changed;
+    }
+
+    /// Whether a mailbox gets the badge limits.
+    pub fn has_badge(&self, tag_hex: &str) -> bool {
+        self.badged.contains(&tag_hex.trim().to_lowercase())
+    }
+
+    /// Most mail and bytes this mailbox may hold.
+    fn quota_of(&self, tag: &str) -> (usize, usize) {
+        let l = &self.limits;
+        if self.badged.contains(tag) {
+            (
+                l.badge_max_mail_per_mailbox.max(l.max_mail_per_mailbox),
+                l.badge_max_bytes_per_mailbox.max(l.max_bytes_per_mailbox),
+            )
+        } else {
+            (l.max_mail_per_mailbox, l.max_bytes_per_mailbox)
+        }
+    }
+
     fn expiry_of(&self, b: &Mailbox) -> i64 {
         if b.visitor {
             self.limits.visitor_expiry_ms
@@ -294,6 +342,7 @@ impl Mailboxes {
             .collect();
         for k in gone {
             self.boxes.remove(&k);
+            self.badged.remove(&k);
             if let Some(mail) = self.mail.remove(&k) {
                 for m in mail.into_values() {
                     self.ids.remove(&m.id);
@@ -547,8 +596,9 @@ impl Mailboxes {
             .get(&tag)
             .map(|m| (m.len(), m.values().map(|x| x.size).sum::<usize>()))
             .unwrap_or((0, 0));
-        if held.0 >= self.limits.max_mail_per_mailbox
-            || held.1 + size > self.limits.max_bytes_per_mailbox
+        let (max_mail, max_bytes) = self.quota_of(&tag);
+        if held.0 >= max_mail
+            || held.1 + size > max_bytes
             || self.total_bytes + size > self.limits.max_total_bytes
         {
             return PutOutcome::Refused(Refusal::Full);
@@ -661,6 +711,11 @@ impl Mailboxes {
         }
         let mut out = Vec::new();
         let mut next = since_seq;
+        // The answer must fit in one frame: stop at `max_fetch_bytes` (always at least one
+        // envelope). Before this, a mailbox of large envelopes answered with more than a frame
+        // holds, the session failed, and the owner fetched the same first batch for ever.
+        let budget = self.limits.max_fetch_bytes.max(1);
+        let mut bytes = 0usize;
         if let Some(box_mail) = self.mail.get_mut(&tag) {
             for m in box_mail
                 .range_mut(since_seq + 1..)
@@ -668,6 +723,12 @@ impl Mailboxes {
                 .filter(|m| m.expires_ms >= now)
                 .take(limit.max(1))
             {
+                // Room for the item's seq and stamps besides the envelope.
+                let cost = m.size + 1024;
+                if !out.is_empty() && bytes + cost > budget {
+                    break;
+                }
+                bytes += cost;
                 if let Some(sg) = signer
                     && !m.stamps.iter().any(|s| s.ev == StampEvent::Fetched)
                     && let Some(st) = TransitStamp::sign(sg, &m.id, StampEvent::Fetched, now)
@@ -817,6 +878,119 @@ mod tests {
 
     fn env(id: u8, tag: &str) -> serde_json::Value {
         serde_json::json!({ "v": 1, "id": hex::encode(&[id; 32]), "mailbox_tag": tag, "ciphertext": "00" })
+    }
+
+    fn big_env(id: u16, tag: &str, bytes: usize) -> serde_json::Value {
+        let mut k = [0u8; 32];
+        k[..2].copy_from_slice(&id.to_be_bytes());
+        serde_json::json!({ "v": 1, "id": hex::encode(&k), "mailbox_tag": tag, "ciphertext": "0".repeat(bytes) })
+    }
+
+    #[test]
+    fn badge_holders_mailbox_holds_more_but_rate_limits_stay() {
+        let limits = Limits {
+            max_mail_per_mailbox: 3,
+            badge_max_mail_per_mailbox: 6,
+            mailbox_per_hour: 5,
+            ..Limits::default()
+        };
+        let mut m = Mailboxes::new(limits);
+        let (alice, alice_tag) = person(40);
+        let (bob, bob_tag) = person(50);
+        m.register(&alice, None, false, 0).unwrap();
+        m.register(&bob, None, false, 0).unwrap();
+        m.set_badge(&alice_tag, true);
+        assert!(m.has_badge(&alice_tag) && !m.has_badge(&bob_tag));
+        let put = |m: &mut Mailboxes, id: u16, tag: &str| m.put(big_env(id, tag, 10), None, "s", None, 1_000);
+        for i in 0..3 {
+            assert!(matches!(put(&mut m, i, &bob_tag), PutOutcome::Accepted { .. }));
+        }
+        assert_eq!(
+            put(&mut m, 3, &bob_tag),
+            PutOutcome::Refused(Refusal::Full),
+            "normal quota"
+        );
+        for i in 0..5 {
+            assert!(matches!(
+                put(&mut m, 100 + i, &alice_tag),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        // Past the normal quota, but the hourly limit is everyone's.
+        assert_eq!(
+            put(&mut m, 105, &alice_tag),
+            PutOutcome::Refused(Refusal::RateLimited)
+        );
+        // A badge taken back takes the larger quota back (held mail stays until fetched).
+        m.set_badge(&alice_tag, false);
+        let later = 1_000 + 2 * HOUR;
+        assert_eq!(
+            m.put(big_env(106, &alice_tag, 10), None, "s", None, later),
+            PutOutcome::Refused(Refusal::Full)
+        );
+        // The mark survives a snapshot.
+        m.set_badge(&alice_tag, true);
+        let back = Mailboxes::restore(&m.snapshot(), m.limits.clone()).unwrap();
+        assert!(back.has_badge(&alice_tag));
+    }
+
+    #[test]
+    fn a_fetch_fits_in_one_frame() {
+        let mut m = Mailboxes::new(Limits::default());
+        let (alice, alice_tag) = person(60);
+        m.register(&alice, None, false, 0).unwrap();
+        // 40 envelopes of ~60 KB (2.4 MB): more than one frame (1 MiB) takes.
+        for i in 0..40 {
+            assert!(matches!(
+                m.put(
+                    big_env(i, &alice_tag, 60_000),
+                    None,
+                    &format!("s{i}"),
+                    None,
+                    1_000
+                ),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        let signer = SeedSigner([9; 32]);
+        let mut since = 0;
+        let mut got = 0;
+        let mut acks: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let (mail, next) = m
+                .fetch(
+                    &alice_tag,
+                    since,
+                    crate::proto::MAX_FETCH,
+                    &acks,
+                    Some(&signer),
+                    2_000,
+                )
+                .unwrap();
+            if mail.is_empty() {
+                break;
+            }
+            let frame = serde_json::to_vec(&mail).unwrap().len();
+            assert!(frame < crate::proto::MAX_FRAME_V2, "{frame} bytes in one answer");
+            got += mail.len();
+            since = next;
+            acks = mail.iter().map(|x| x.id.clone()).collect();
+        }
+        assert_eq!(got, 40, "every envelope came, a frame at a time");
+        m.fetch(&alice_tag, since, 10, &acks, None, 3_000).unwrap();
+        assert_eq!(m.mail_count(), 0, "all acknowledged");
+        // One envelope larger than the budget still comes (alone).
+        let mut one = Mailboxes::new(Limits {
+            max_fetch_bytes: 1_000,
+            ..Limits::default()
+        });
+        one.register(&alice, None, false, 0).unwrap();
+        one.put(big_env(1, &alice_tag, 5_000), None, "s", None, 1_000);
+        one.put(big_env(2, &alice_tag, 5_000), None, "s", None, 1_000);
+        assert_eq!(
+            one.fetch(&alice_tag, 0, 200, &[], None, 2_000).unwrap().0.len(),
+            1
+        );
     }
 
     #[test]
