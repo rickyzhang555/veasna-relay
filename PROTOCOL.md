@@ -364,6 +364,103 @@ IP and per endpoint, 5 opens and 10 joins per 10 minutes; 120 joins a minute in 
 kept in memory only. The client IP is the one the relay saw when the client connected (from
 `X-Forwarded-For` behind the built-in front or a trusted proxy).
 
+## Relay admin (`admin`)
+
+Whoever runs a relay can link their own messenger app to it as an **admin**, to see the relay's
+stats and how much mail each account keeps, and to run maintenance. It is on by default
+(`[endpoint.admin]`), but nobody is an admin until the host makes an invite. `admin` is never
+listed in `welcome` or caps: a client finds out by trying.
+
+**What admins can't see.** Mail is sealed end to end, and the admin view adds no way around
+that: it never shows envelopes, envelope ids, senders, contact passes or stamp details. It does
+show **which account (root key) keeps how much mail**, so clients should tell their users that
+a relay's operator can see how much mail their account keeps on it.
+
+### Linking an admin
+
+1. On the relay host, `veasna-relay admin invite [--label NAME]` prints a link and a QR code:
+
+   ```text
+   veasna://relay-admin?relay=<relay URL, percent-encoded>&id=<relay endpoint id, hex>&code=<64 hex>
+   ```
+
+   `code` is 32 random bytes. The relay keeps only `SHA-256(code)`, and the invite can be
+   redeemed **once**, within `invite_minutes` (15 by default). Clients also accept the same link
+   with `imcloud://`.
+2. The app connects to `id` through `relay` (as for any session, see "Finding the endpoint") and
+   sends `admin_redeem` with the code.
+3. The relay pins the app's **endpoint id** as an admin. From then on that key, proven by the
+   QUIC handshake of every connection, is the credential: there is no token to keep or leak.
+   Admin access **does not expire**. It ends when the host runs `veasna-relay admin revoke <id>`
+   or an admin sends the `revoke` action (an app can revoke itself to unlink).
+
+### Frames
+
+Admin frames work in a session of any version. Every frame's `t` starts with `admin_`. Answers
+may be up to 1 MiB, so a client should read them with the version-2 size limit.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"admin_redeem","code":"…","label":"Pixel 8"}` | Redeem an invite; `label` is used when the invite has none |
+| relay → client | `{"t":"admin_linked","admin":{…},"endpoint_id":"…","public_url":"…","version":"0.2.0"}` | The caller is an admin now (`admin` as in `admin_admins_ok`) |
+| client → relay | `{"t":"admin_stats","history":"none"}` | Stats now; `history` `day` adds one sample a minute for 24 h, `month` one an hour for 30 days |
+| relay → client | `{"t":"admin_stats_ok","stats":{…},"history":[…]}` | See below |
+| client → relay | `{"t":"admin_usage","sort":"bytes","offset":0,"limit":200}` | Mail usage per account, one page (`limit` at most 200); `sort`: `bytes`, `mail`, `oldest`, `last_seen`, `registered` |
+| relay → client | `{"t":"admin_usage_ok","total":12,"offset":0,"items":[…]}` | See below |
+| client → relay | `{"t":"admin_audit","limit":100,"before_ms":…}` | The newest audit entries (at most 500), older than `before_ms` when set |
+| relay → client | `{"t":"admin_audit_ok","entries":[{"at_ms":…,"admin":"…","action":"…","target":"…","detail":"…"}]}` | Newest first; `admin` is an endpoint id, or `cli` for the host |
+| client → relay | `{"t":"admin_admins"}` | Admins and blocks |
+| relay → client | `{"t":"admin_admins_ok","admins":[{"id":"…","label":"…","added_ms":…,"last_used_ms":…,"you":true}],"blocks":{"endpoints":[{"id":"…","at_ms":…,"by":"…"}],"roots":[…]}}` | `you` marks the caller |
+| client → relay | `{"t":"admin_action","action":"…","target":"…","label":"…"}` | Run an action (below) |
+| relay → client | `{"t":"admin_action_ok","action":"…","target":"…","changed":2,"bytes":5120,"invite":"…"}` | `changed`: items affected; `bytes`: bytes freed; `invite`: the link, for `invite` |
+
+Errors are `error` frames: `forbidden` (the caller isn't an admin: the answer to **every**
+admin frame, known or not, and to a bad, used or expired code), `invalid`, `not_found`,
+`unavailable` (for example usage on a relay without the mailbox), `rate_limited`, `failed`.
+
+**Stats** (`stats`), counts only: `version`, `started_ms`, `uptime_secs`, `features`, `tls`,
+`quic`, `cert_expires_ms` (the TLS certificate's expiry, when the relay can read it), `access`
+(`mode`, `list_size`, `connections`, `endpoints`, `allowed_total`, `denied_total`,
+`over_capacity_total`), `list` (endpoint list sources), `sessions`, `max_sessions`,
+`peak_connections`, `traffic` (`bytes_in`, `bytes_out`, `packets_in`, `packets_out`,
+`packets_dropped`, `bytes_rate_limited`, `conns_rate_limited`), `mailbox` (`mailboxes`,
+`max_mailboxes`, `mail`, `bytes`, `max_bytes`, `visitors`, `badged`, `blocked_roots`, `online`,
+`put`, `fetched`, `refused` by reason, `lookups_rate_limited`) and `admin_requests`. Counters
+count since the relay started. A client ignores fields it doesn't know.
+
+**History samples:** `{at_ms, connections, endpoints, sessions, mailboxes, mail, mail_bytes,
+bytes_in, bytes_out, denied, over_capacity, put, refused}`. The counters (`bytes_*`, `denied`,
+`over_capacity`, `put`, `refused`) are what happened during the sample's interval (a minute or
+an hour). The rest is the value at its end, except `connections`, `endpoints` and `sessions` in
+hour samples, which are the hour's highest. History is kept in memory and starts again when the
+relay restarts.
+
+**Usage rows:** `{mailbox, root, mail, bytes, oldest_ms, newest_ms, registered_ms, last_seen_ms,
+expires_ms, max_mail, max_bytes, secured, passes, visitor, pq_pinned, badge, level}`. `root` is
+the account's root public key. `passes` is a count, `level` the owner's reputation level (when
+the relay keeps the ledger), and `max_*` is this mailbox's quota (the badge quota for badge
+holders). Clients may show an account's public `@@name` or profile name next to `root` when they
+know one; the relay never looks names up.
+
+**Actions:**
+
+| `action` | `target` | Does |
+|---|---|---|
+| `clear_mailbox` | mailbox tag | Deletes its mail (lost for good; ask the user first). The registration stays |
+| `drop_mailbox` | mailbox tag | Drops the registration with its mail; its owner can register again |
+| `block_endpoint` / `unblock_endpoint` | endpoint id | The relay refuses (or admits again) this endpoint whatever the access mode. The relay itself and admins can't be blocked |
+| `block_root` / `unblock_root` | account root | Drops the account's mailbox; its registrations are refused (`blocked`) until unblocked |
+| `reload` | — | Re-reads the endpoint lists and served files now |
+| `prune` | — | Drops expired mail and lapsed registrations now |
+| `invite` | — | Makes a one-time invite for another admin (`label`); the link comes back in `invite` |
+| `revoke` | admin endpoint id | Removes an admin (yourself too) |
+
+Every redeem and action is appended to the relay's audit log, which admins read with
+`admin_audit`. Entries name the admin, the action and its target, never mail content.
+
+**Limits:** 5 redeem attempts per endpoint and per IP, and 30 in all, per 10 minutes. Each admin
+may send 50 admin frames per 10 seconds. None of this changes the relay's other limits.
+
 ## Coming next
 
 - **`assist`, layer 2.** A local assist relay on a shop's or office's LAN that also relays media

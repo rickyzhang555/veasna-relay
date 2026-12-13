@@ -130,6 +130,8 @@ pub struct RelayAccess {
     list: Arc<EndpointList>,
     /// The relay's own endpoints (`[endpoint]`), always admitted.
     own: Mutex<HashSet<EndpointId>>,
+    /// Endpoints an admin blocked (`[endpoint.admin]`): refused whatever the mode.
+    blocked: RwLock<HashSet<EndpointId>>,
     caps: ConnectionCaps,
     live: Mutex<Live>,
     allowed: AtomicU64,
@@ -145,6 +147,7 @@ impl RelayAccess {
             mode,
             list,
             own: Mutex::new(HashSet::new()),
+            blocked: RwLock::new(HashSet::new()),
             caps,
             live: Mutex::new(Live::default()),
             allowed: AtomicU64::new(0),
@@ -198,10 +201,31 @@ impl RelayAccess {
         self.own.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
     }
 
+    /// Replaces the endpoints an admin blocked.
+    pub fn set_blocked(&self, ids: HashSet<EndpointId>) {
+        *self.blocked.write().unwrap_or_else(|p| p.into_inner()) = ids;
+    }
+
+    /// Whether an admin blocked this endpoint.
+    pub fn is_blocked(&self, id: &EndpointId) -> bool {
+        self.blocked
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+    }
+
     /// Whether the endpoint passes the list check (ignores connection caps).
     pub fn is_listed_ok(&self, id: &EndpointId) -> bool {
         if self.own.lock().unwrap_or_else(|p| p.into_inner()).contains(id) {
             return true;
+        }
+        if self
+            .blocked
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(id)
+        {
+            return false;
         }
         match self.mode {
             AccessMode::Open => true,

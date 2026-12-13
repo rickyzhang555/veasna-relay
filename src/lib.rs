@@ -4,6 +4,7 @@
 //! other directly. It never sees message contents. Access is decided per iroh endpoint ID.
 
 pub mod access;
+pub mod admin;
 pub mod cert;
 pub mod config;
 pub mod endpoint;
@@ -15,6 +16,7 @@ pub mod reload;
 pub mod rendezvous;
 pub mod reputation;
 pub mod server;
+pub mod stats;
 
 pub use access::{AccessMode, RelayAccess};
 pub use config::Config;

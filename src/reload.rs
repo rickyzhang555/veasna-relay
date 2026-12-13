@@ -484,6 +484,7 @@ pub fn spawn_reloader(
     list: Arc<EndpointList>,
     stats: Arc<ReloadStats>,
     interval: Duration,
+    force: Arc<tokio::sync::Notify>,
 ) -> Option<JoinHandle<()>> {
     if !source.has_watchable_source() {
         return None;
@@ -513,12 +514,13 @@ pub fn spawn_reloader(
                 tokio::select! {
                     _ = ticker.tick() => false,
                     _ = hup_fut => true,
+                    _ = force.notified() => true,
                 }
             };
             #[cfg(not(unix))]
-            let forced = {
-                ticker.tick().await;
-                false
+            let forced = tokio::select! {
+                _ = ticker.tick() => false,
+                _ = force.notified() => true,
             };
             if !forced && !poll {
                 continue;

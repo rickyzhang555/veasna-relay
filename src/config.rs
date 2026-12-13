@@ -258,6 +258,49 @@ pub struct EndpointSection {
     /// presence lookups. Needs the mailbox.
     #[serde(default)]
     pub presence: PresenceSection,
+    /// `[endpoint.admin]`: admins linked from a messenger app (stats, mail usage, maintenance;
+    /// PROTOCOL.md `admin`). On by default; nobody is an admin until the host makes an invite.
+    #[serde(default)]
+    pub admin: AdminSection,
+}
+
+/// `[endpoint.admin]` — relay admins: devices linked with a one-time invite made on the host
+/// (`veasna-relay admin invite`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSection {
+    /// Answer admin frames (default `true`). Off: every admin frame is `unknown`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Where admins, invites, blocks and the audit log live (written by the relay and by
+    /// `veasna-relay admin`).
+    #[serde(default = "default_admin_dir")]
+    pub dir: PathBuf,
+    /// How long an invite can be redeemed (minutes).
+    #[serde(default = "default_invite_minutes")]
+    pub invite_minutes: u64,
+}
+
+impl Default for AdminSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: default_admin_dir(),
+            invite_minutes: default_invite_minutes(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_admin_dir() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/admin")
+}
+
+fn default_invite_minutes() -> u64 {
+    15
 }
 
 /// `[endpoint.presence]` — the presence mesh between relays (`presence_mesh`, PROTOCOL.md).
@@ -541,6 +584,7 @@ impl Default for EndpointSection {
             rendezvous: RendezvousSection::default(),
             reputation: ReputationSection::default(),
             presence: PresenceSection::default(),
+            admin: AdminSection::default(),
         }
     }
 }

@@ -31,6 +31,9 @@ pub struct RunningRelay {
     reloader: Option<JoinHandle<()>>,
     health: Option<(SocketAddr, JoinHandle<()>)>,
     endpoint: Option<crate::endpoint::EndpointHandle>,
+    /// Stats for relay admins (and their one-minute sampler).
+    pub stats: Arc<crate::stats::StatsHub>,
+    sampler: Option<JoinHandle<()>>,
 }
 
 impl RunningRelay {
@@ -102,6 +105,9 @@ impl RunningRelay {
         if let Some((_, h)) = self.health.take() {
             h.abort();
         }
+        if let Some(h) = self.sampler.take() {
+            h.abort();
+        }
         if let Some(e) = self.endpoint.take() {
             e.shutdown().await;
         }
@@ -159,9 +165,12 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
     ));
     access.set_trust_forwarded(cfg.access.trust_forwarded_for || cfg.files.enabled);
 
+    let stats = Arc::new(crate::stats::StatsHub::new());
+    let triggers = crate::admin::ReloadTriggers::default();
+
     let mut file_store = None;
     let (server, front, file_reloader) = if cfg.files.enabled {
-        let (store, file_reloader) = files::init_and_spawn(&cfg.files);
+        let (store, file_reloader) = files::init_and_spawn(&cfg.files, triggers.files.clone());
         file_store = Some(store.clone());
         let front_tls = match &cfg.tls {
             Some(t) => Some(front::build_front_tls(t).await?),
@@ -211,7 +220,14 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         let local: iroh::RelayUrl = format!("http://127.0.0.1:{port}")
             .parse()
             .map_err(|e| anyhow!("loopback relay URL: {e}"))?;
-        let handle = crate::endpoint::spawn(&cfg.endpoint, local, access.clone()).await?;
+        let handle = crate::endpoint::spawn(
+            &cfg.endpoint,
+            local,
+            access.clone(),
+            stats.clone(),
+            triggers.clone(),
+        )
+        .await?;
         if let (Some(store), Some(url)) = (&file_store, &cfg.endpoint.public_url) {
             store.set_generated(
                 files::CAPS_PATH,
@@ -229,6 +245,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         list,
         reload_stats.clone(),
         Duration::from_secs(cfg.access.reload_interval_secs),
+        triggers.lists.clone(),
     );
 
     let health = if cfg.status.enabled {
@@ -247,6 +264,32 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         None
     };
 
+    let mut cert_files = Vec::new();
+    if let Some(t) = &cfg.tls {
+        match t.cert_mode {
+            CertMode::Acme => cert_files.push(t.cert_dir.clone()),
+            _ => cert_files.push(t.cert_path()),
+        }
+    }
+    if let Some(p) = cfg.quic.as_ref().and_then(|q| q.cert_path.clone()) {
+        cert_files.push(p);
+    }
+    stats.set_sources(crate::stats::Sources {
+        access: access.clone(),
+        reload: reload_stats.clone(),
+        metrics: Some(server.metrics().server.clone()),
+        mailbox: endpoint.as_ref().and_then(|e| e.mailbox.clone()),
+        sessions: endpoint.as_ref().map(|e| (e.sessions.clone(), e.max_sessions)),
+        features: endpoint.as_ref().map(|e| e.features()).unwrap_or_default(),
+        tls: cfg.tls.is_some(),
+        quic: server.quic_addr().is_some(),
+        cert_files,
+    });
+    let sampler = endpoint
+        .as_ref()
+        .is_some_and(|e| e.admin.is_some())
+        .then(|| stats.spawn_sampler());
+
     Ok(RunningRelay {
         server,
         front,
@@ -256,6 +299,8 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         reloader,
         health,
         endpoint,
+        stats,
+        sampler,
     })
 }
 

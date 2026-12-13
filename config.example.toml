@@ -93,6 +93,15 @@ http_bind = "[::]:80"
 # joins_per_client = 10
 # joins_per_minute = 120   # everyone together
 
+# Relay admin: link your messenger app to see stats and each account's mail usage and to run
+# maintenance (clear or drop a mailbox, block, reload, prune). On by default, but nobody is an
+# admin until you run `veasna-relay admin invite` on this host and open the link in your app.
+# Admins never see mail content, senders or contact passes. Every action goes to dir/audit.log.
+# [endpoint.admin]
+# enabled = true
+# dir = "/var/lib/veasna-relay/admin"
+# invite_minutes = 15      # how long an invite can be redeemed
+
 [access]
 # "allowlist": only listed endpoint IDs may use the relay (default).
 # "denylist":  everyone except listed endpoint IDs.

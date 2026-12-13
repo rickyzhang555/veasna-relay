@@ -60,6 +60,29 @@ is **secured by default**:
 The open crate [`veasna-mailbox`](crates/veasna-mailbox) holds the rules, passes, stamps and
 frames; ImCloud's Mini LAN Agent links the same crate. The protocol is in [PROTOCOL.md](PROTOCOL.md).
 
+## Relay admin: your relay in your messenger app
+
+Link your own messenger app to the relay you run and see how it's doing:
+
+```bash
+veasna-relay admin invite --label "My phone"     # docker: docker exec veasna-relay veasna-relay admin invite
+```
+
+The command prints a link and a QR code. Open it in your app (Settings → Relays → "Link a relay I
+run") within 15 minutes; it works once. Your app's device key becomes an admin and stays one until
+you run `veasna-relay admin revoke <id>` (see `admin list`) or unlink in the app. Admins see:
+
+- **stats**: uptime, version, connections, traffic, rate limiting, mailbox totals, refusals by
+  reason and certificate expiry, with charts for the last day and month;
+- **mail usage per account**: which account (root key) keeps how much mail, how old it is and
+  how much of its quota it uses. Never message content, senders or contact passes. Tell your
+  users this: a relay's operator can see how much mail each account keeps on it;
+- **maintenance**: clear or drop a mailbox, block or unblock an endpoint or an account, reload the
+  lists, clean up expired mail, invite and revoke admins.
+
+Every action goes to `audit.log` in `[endpoint.admin] dir` (`veasna-relay admin audit`). The
+frames are in [PROTOCOL.md](PROTOCOL.md#relay-admin-admin).
+
 ## Quick start
 
 ```bash

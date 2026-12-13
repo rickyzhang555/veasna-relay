@@ -13,6 +13,7 @@
 //!
 //! Formats are byte for byte those of ImCloud (docs/SPEC.md §6.23.2, §6.23.8.5, §6.23.17).
 
+pub mod admin;
 pub mod cert;
 pub mod hex;
 pub mod intro;

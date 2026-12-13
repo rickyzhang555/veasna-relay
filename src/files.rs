@@ -195,7 +195,10 @@ pub fn check_config_files(cfg: &FilesSection) -> Result<()> {
 }
 
 /// Loads discovery files once immediately and spawns a background reloader task (polling + SIGHUP).
-pub fn init_and_spawn(cfg: &FilesSection) -> (Arc<FileStore>, Option<JoinHandle<()>>) {
+pub fn init_and_spawn(
+    cfg: &FilesSection,
+    force: Arc<tokio::sync::Notify>,
+) -> (Arc<FileStore>, Option<JoinHandle<()>>) {
     let store = Arc::new(FileStore::default());
     let mut slots = configured_slots(cfg);
     let max_bytes = cfg.max_file_bytes;
@@ -228,12 +231,13 @@ pub fn init_and_spawn(cfg: &FilesSection) -> (Arc<FileStore>, Option<JoinHandle<
                 tokio::select! {
                     _ = ticker.tick() => false,
                     _ = hup_fut => true,
+                    _ = force.notified() => true,
                 }
             };
             #[cfg(not(unix))]
-            let forced = {
-                ticker.tick().await;
-                false
+            let forced = tokio::select! {
+                _ = ticker.tick() => false,
+                _ = force.notified() => true,
             };
             if !forced && !poll {
                 continue;

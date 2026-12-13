@@ -115,6 +115,8 @@ pub enum Refusal {
     IntroLimit,
     /// This sender already has an intro waiting in this mailbox.
     IntroPending,
+    /// The holder's admin blocked this account.
+    Blocked,
 }
 
 impl Refusal {
@@ -129,6 +131,7 @@ impl Refusal {
             Refusal::PostQuantum => "post_quantum",
             Refusal::IntroLimit => "intro_limit",
             Refusal::IntroPending => "intro_pending",
+            Refusal::Blocked => "blocked",
         }
     }
 }
@@ -244,6 +247,9 @@ pub struct Mailboxes {
     /// owner's badge certificate: they get the badge limits.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     badged: HashSet<String>,
+    /// Account roots (hex) an admin blocked: they can't register a mailbox here.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    blocked_roots: HashSet<String>,
     next_seq: u64,
     total_bytes: usize,
     #[serde(skip)]
@@ -411,6 +417,9 @@ impl Mailboxes {
         now: i64,
     ) -> Result<Registered, Refusal> {
         self.prune(now);
+        if self.blocked_roots.contains(&hex::encode(&cert.root_pub)) {
+            return Err(Refusal::Blocked);
+        }
         let tag = hex::encode(&mailbox_tag(&cert.root_pub));
         let dev = hex::encode(&cert.device_sign_pub);
         let pq_key = pq_key.map(|k| k.trim().to_lowercase());
@@ -860,6 +869,120 @@ impl Mailboxes {
     }
 }
 
+/// What an admin of the holder may see and do (relay admin, PROTOCOL.md `admin`). Usage lists
+/// counts, sizes and ages only: never envelopes, envelope ids, senders or passes.
+impl Mailboxes {
+    /// Mail usage of every registered mailbox, in no particular order.
+    pub fn usage(&self) -> Vec<crate::admin::MailboxUsage> {
+        self.boxes
+            .iter()
+            .map(|(tag, b)| {
+                let mail = self.mail.get(tag);
+                let (max_mail, max_bytes) = self.quota_of(tag);
+                let mut oldest = None;
+                let mut newest = None;
+                let mut bytes = 0usize;
+                let mut count = 0usize;
+                for m in mail.into_iter().flat_map(|m| m.values()) {
+                    count += 1;
+                    bytes += m.size;
+                    oldest = Some(oldest.map_or(m.received_ms, |o: i64| o.min(m.received_ms)));
+                    newest = Some(newest.map_or(m.received_ms, |n: i64| n.max(m.received_ms)));
+                }
+                crate::admin::MailboxUsage {
+                    mailbox: tag.clone(),
+                    root: b.root_hex.clone(),
+                    mail: count,
+                    bytes,
+                    oldest_ms: oldest,
+                    newest_ms: newest,
+                    registered_ms: b.registered_ms,
+                    last_seen_ms: b.last_seen_ms,
+                    expires_ms: b.last_seen_ms + self.expiry_of(b),
+                    max_mail,
+                    max_bytes,
+                    secured: b.secured,
+                    passes: b.passes.len(),
+                    visitor: b.visitor,
+                    pq_pinned: !b.pq_keys.is_empty(),
+                    badge: self.badged.contains(tag),
+                    level: self.levels.get(tag).copied(),
+                }
+            })
+            .collect()
+    }
+
+    /// Totals and limits of the whole store.
+    pub fn totals(&self) -> crate::admin::MailboxTotals {
+        crate::admin::MailboxTotals {
+            mailboxes: self.boxes.len(),
+            max_mailboxes: self.limits.max_mailboxes,
+            mail: self.ids.len(),
+            bytes: self.total_bytes,
+            max_bytes: self.limits.max_total_bytes,
+            visitors: self.boxes.values().filter(|b| b.visitor).count(),
+            badged: self.badged.len(),
+            blocked_roots: self.blocked_roots.len(),
+        }
+    }
+
+    /// Deletes all mail of a mailbox (the registration stays). Returns the envelopes and bytes
+    /// removed. Their stamps go too: the mail was never fetched.
+    pub fn clear_mailbox(&mut self, tag_hex: &str) -> (usize, usize) {
+        let tag = tag_hex.trim().to_lowercase();
+        let Some(mail) = self.mail.remove(&tag) else {
+            return (0, 0);
+        };
+        let mut n = 0;
+        let mut bytes = 0;
+        for m in mail.into_values() {
+            self.ids.remove(&m.id);
+            self.total_bytes -= m.size;
+            n += 1;
+            bytes += m.size;
+        }
+        self.dirty = true;
+        (n, bytes)
+    }
+
+    /// Drops a registration with its mail. Its owner can register again (unless blocked).
+    pub fn drop_mailbox(&mut self, tag_hex: &str) -> bool {
+        let tag = tag_hex.trim().to_lowercase();
+        self.clear_mailbox(&tag);
+        self.badged.remove(&tag);
+        self.levels.remove(&tag);
+        let gone = self.boxes.remove(&tag).is_some();
+        self.dirty |= gone;
+        gone
+    }
+
+    /// Blocks an account root (hex): its mailbox is dropped and it can't register again.
+    /// Returns false for a key that isn't 32 bytes of hex.
+    pub fn block_root(&mut self, root_hex: &str) -> bool {
+        let Some(root) = hex::decode_array::<32>(root_hex.trim()) else {
+            return false;
+        };
+        self.drop_mailbox(&hex::encode(&mailbox_tag(&root)));
+        self.blocked_roots.insert(hex::encode(&root));
+        self.dirty = true;
+        true
+    }
+
+    /// Lifts a block. Returns whether the root was blocked.
+    pub fn unblock_root(&mut self, root_hex: &str) -> bool {
+        let gone = self.blocked_roots.remove(&root_hex.trim().to_lowercase());
+        self.dirty |= gone;
+        gone
+    }
+
+    /// Blocked account roots (hex), sorted.
+    pub fn blocked_roots(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.blocked_roots.iter().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,6 +1007,48 @@ mod tests {
         let mut k = [0u8; 32];
         k[..2].copy_from_slice(&id.to_be_bytes());
         serde_json::json!({ "v": 1, "id": hex::encode(&k), "mailbox_tag": tag, "ciphertext": "0".repeat(bytes) })
+    }
+
+    #[test]
+    fn admin_usage_clear_drop_and_block() {
+        let mut m = Mailboxes::new(Limits::default());
+        let (alice, alice_tag) = person(70);
+        let (bob, bob_tag) = person(80);
+        m.register(&alice, None, false, 0).unwrap();
+        m.register(&bob, None, false, 0).unwrap();
+        for i in 0..3u16 {
+            assert!(matches!(
+                m.put(big_env(i, &alice_tag, 100), None, "s", None, 1_000 + i as i64),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        let usage = m.usage();
+        let a = usage.iter().find(|u| u.mailbox == alice_tag).unwrap();
+        assert_eq!((a.mail, a.oldest_ms, a.newest_ms), (3, Some(1_000), Some(1_002)));
+        assert_eq!(a.root, hex::encode(&alice.root_pub));
+        assert!(a.bytes > 300 && a.max_mail == 2_000);
+        // Usage never carries envelope content or ids.
+        let text = serde_json::to_string(&usage).unwrap();
+        assert!(!text.contains("ciphertext") && !text.contains(&hex::encode(&[0u8; 30])));
+        assert_eq!(m.totals().mail, 3);
+
+        let (n, bytes) = m.clear_mailbox(&alice_tag);
+        assert_eq!((n, bytes), (3, a.bytes));
+        assert_eq!((m.mail_count(), m.total_bytes()), (0, 0));
+        assert!(m.mailbox(&alice_tag).is_some(), "the registration stays");
+
+        assert!(m.drop_mailbox(&bob_tag));
+        assert!(m.mailbox(&bob_tag).is_none());
+        m.register(&bob, None, false, 10).unwrap();
+
+        assert!(m.block_root(&hex::encode(&bob.root_pub)));
+        assert!(m.mailbox(&bob_tag).is_none());
+        assert_eq!(m.register(&bob, None, false, 20).unwrap_err(), Refusal::Blocked);
+        let back = Mailboxes::restore(&m.snapshot(), m.limits.clone()).unwrap();
+        assert_eq!(back.blocked_roots(), vec![hex::encode(&bob.root_pub)]);
+        assert!(m.unblock_root(&hex::encode(&bob.root_pub)));
+        m.register(&bob, None, false, 30).unwrap();
+        assert!(!m.block_root("not hex"));
     }
 
     #[test]

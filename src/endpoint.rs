@@ -194,6 +194,11 @@ pub struct EndpointHandle {
     pub rendezvous: Option<Arc<Rendezvous>>,
     /// The reputation ledger, when `[endpoint.reputation] enabled`.
     pub reputation: Option<Arc<RepService>>,
+    /// Relay admin, when `[endpoint.admin] enabled` (the default).
+    pub admin: Option<Arc<crate::admin::AdminService>>,
+    /// Open sessions are the permits taken from this semaphore of `max_sessions`.
+    pub sessions: Arc<Semaphore>,
+    pub max_sessions: usize,
     rep_tasks: Vec<JoinHandle<()>>,
     task: JoinHandle<()>,
     saver: Option<JoinHandle<()>>,
@@ -314,6 +319,8 @@ pub async fn spawn(
     cfg: &EndpointSection,
     local_relay: RelayUrl,
     access: Arc<RelayAccess>,
+    hub: Arc<crate::stats::StatsHub>,
+    reload: crate::admin::ReloadTriggers,
 ) -> Result<EndpointHandle> {
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
@@ -353,9 +360,31 @@ pub async fn spawn(
         .bind()
         .await
         .map_err(|e| anyhow!("cannot start the relay's endpoint: {e}"))?;
+    let admin = if cfg.admin.enabled {
+        match crate::admin::AdminService::open(
+            &cfg.admin,
+            access.clone(),
+            mailbox.clone(),
+            hub,
+            reload,
+            hex(endpoint.id().as_bytes()),
+            cfg.public_url.clone().unwrap_or_default(),
+        ) {
+            Ok(a) => Some(Arc::new(a)),
+            Err(e) => {
+                tracing::warn!("relay admin off: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let ep = endpoint.clone();
     let idle = Duration::from_secs(cfg.idle_timeout_secs.max(PING_SECS + 5));
-    let sessions = Arc::new(Semaphore::new(cfg.max_sessions.max(1)));
+    let max_sessions = cfg.max_sessions.max(1);
+    let sessions = Arc::new(Semaphore::new(max_sessions));
+    let sessions_out = sessions.clone();
+    let ad = admin.clone();
     let mb = mailbox.clone();
     let rdv = rendezvous.clone();
     let rp = reputation.clone();
@@ -367,6 +396,7 @@ pub async fn spawn(
             let mb = mb.clone();
             let rdv = rdv.clone();
             let rp = rp.clone();
+            let ad = ad.clone();
             let id = next_session.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
@@ -384,6 +414,7 @@ pub async fn spawn(
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
                     reputation: rp.as_deref(),
+                    admin: ad.as_deref(),
                     client_ip: access.client_ip(&peer),
                 };
                 if let Err(e) = serve_session(&conn, idle, &ctx).await {
@@ -421,6 +452,9 @@ pub async fn spawn(
         mailbox,
         rendezvous,
         reputation,
+        admin,
+        sessions: sessions_out,
+        max_sessions,
         rep_tasks,
         task,
         saver,
@@ -451,6 +485,36 @@ pub struct MailboxService {
     pub mesh: Option<Arc<crate::presence_mesh::PresenceMesh>>,
     /// The mesh peers' endpoint ids: their forwarded lookups skip the per-endpoint budget.
     mesh_peers: HashSet<String>,
+    /// Counters since start, for admins' stats.
+    pub counters: MailCounters,
+}
+
+/// Mailbox counters since start (admins' stats; counts only).
+#[derive(Debug, Default)]
+pub struct MailCounters {
+    pub put: std::sync::atomic::AtomicU64,
+    pub fetched: std::sync::atomic::AtomicU64,
+    pub lookups_rate_limited: std::sync::atomic::AtomicU64,
+    refused: Mutex<std::collections::BTreeMap<String, u64>>,
+}
+
+impl MailCounters {
+    fn refused(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, u64>> {
+        self.refused.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn note_refusal(&self, reason: &str) {
+        *self.refused().entry(reason.to_string()).or_insert(0) += 1;
+    }
+
+    /// Refusals by reason.
+    pub fn refused_by_reason(&self) -> std::collections::BTreeMap<String, u64> {
+        self.refused().clone()
+    }
+
+    pub fn refused_total(&self) -> u64 {
+        self.refused().values().sum()
+    }
 }
 
 impl MailboxService {
@@ -490,6 +554,7 @@ impl MailboxService {
             public_url: public_url.to_string(),
             mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
             mesh,
+            counters: MailCounters::default(),
         }
     }
 
@@ -540,11 +605,17 @@ impl MailboxService {
         if !self.mesh_peers.contains(&asker.to_lowercase())
             && !self.presence().allow(&format!("ep:{asker}"), now)
         {
+            self.counters
+                .lookups_rate_limited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return err("rate_limited", "too many lookups; try again in a minute");
         }
         if !own {
             let pass = pass_pub.trim().to_lowercase();
             if !self.presence().allow(&format!("pass:{pass}"), now) {
+                self.counters
+                    .lookups_rate_limited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return err("rate_limited", "too many lookups; try again in a minute");
             }
             let (Some(tag_b), Some(pk), Some(sig)) = (
@@ -674,6 +745,7 @@ impl MailboxService {
             .register_pq(&c, pq, passes, visitor || self.assist, now)
             .map_err(|e| match e {
                 Refusal::PostQuantum => "this device registered with a post-quantum key before; sign with it",
+                Refusal::Blocked => "this account may not use this relay's mailbox",
                 _ => "this relay holds as many mailboxes as it can",
             })?;
         Ok(MailboxFrame::Registered {
@@ -726,6 +798,9 @@ impl MailboxService {
                 ) {
                     PutOutcome::Accepted { stamp } => {
                         any = true;
+                        self.counters
+                            .put
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         PutItem {
                             id,
                             ok: true,
@@ -733,12 +808,15 @@ impl MailboxService {
                             stamp,
                         }
                     }
-                    PutOutcome::Refused(r) => PutItem {
-                        id,
-                        ok: false,
-                        reason: r.as_str().into(),
-                        stamp: None,
-                    },
+                    PutOutcome::Refused(r) => {
+                        self.counters.note_refusal(r.as_str());
+                        PutItem {
+                            id,
+                            ok: false,
+                            reason: r.as_str().into(),
+                            stamp: None,
+                        }
+                    }
                 };
                 out.push(item);
             }
@@ -766,6 +844,9 @@ impl MailboxService {
                 now_ms(),
             )
             .map_err(|_| "not a registered mailbox")?;
+        self.counters
+            .fetched
+            .fetch_add(mail.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let items = mail
             .into_iter()
             .map(|m| MailItem {
@@ -779,6 +860,60 @@ impl MailboxService {
             items,
             next_seq: next,
         })
+    }
+}
+
+/// What relay admins see and do (PROTOCOL.md `admin`). Each change is saved at once.
+impl MailboxService {
+    pub fn totals(&self) -> veasna_mailbox::admin::MailboxTotals {
+        self.lock().totals()
+    }
+
+    pub fn usage(&self) -> Vec<veasna_mailbox::admin::MailboxUsage> {
+        self.lock().usage()
+    }
+
+    /// Deletes a mailbox's mail: (envelopes, bytes).
+    pub fn admin_clear(&self, tag: &str) -> (usize, usize) {
+        let r = self.lock().clear_mailbox(tag);
+        self.save();
+        r
+    }
+
+    /// Drops a registration with its mail: (dropped, envelopes, bytes).
+    pub fn admin_drop(&self, tag: &str) -> (bool, usize, usize) {
+        let (gone, n, bytes) = {
+            let mut s = self.lock();
+            let (n, bytes) = s.clear_mailbox(tag);
+            (s.drop_mailbox(tag), n, bytes)
+        };
+        self.save();
+        (gone, n, bytes)
+    }
+
+    /// Blocks an account root (drops its mailbox). False: not a key.
+    pub fn admin_block_root(&self, root: &str) -> bool {
+        let ok = self.lock().block_root(root);
+        self.save();
+        ok
+    }
+
+    pub fn admin_unblock_root(&self, root: &str) -> bool {
+        let ok = self.lock().unblock_root(root);
+        self.save();
+        ok
+    }
+
+    pub fn blocked_roots(&self) -> Vec<String> {
+        self.lock().blocked_roots()
+    }
+
+    /// Drops expired mail and lapsed registrations now: (mailboxes, envelopes) dropped.
+    pub fn admin_prune(&self) -> (usize, usize) {
+        let before = self.counts();
+        self.prune_and_save();
+        let after = self.counts();
+        (before.0.saturating_sub(after.0), before.1.saturating_sub(after.1))
     }
 }
 
@@ -836,6 +971,7 @@ struct SessionCtx<'a> {
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
     reputation: Option<&'a RepService>,
+    admin: Option<&'a crate::admin::AdminService>,
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
 }
@@ -964,6 +1100,11 @@ async fn serve_session(
             }
             Ok(Frame::Ping { n }) => serde_json::to_value(Frame::Pong { n })?,
             Ok(_) => err("unexpected", "not a client frame"),
+            // Relay admin (PROTOCOL.md `admin`): any version; the caller's endpoint key is checked.
+            Err(_) if ctx.admin.is_some() && veasna_mailbox::admin::is_admin_frame(&v) => ctx
+                .admin
+                .unwrap_or_else(|| unreachable!())
+                .handle(&v, &sender, ctx.client_ip),
             Err(_)
                 if ctx.reputation.is_some()
                     && version >= proto::MAILBOX_VERSION

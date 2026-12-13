@@ -41,6 +41,31 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:9091")]
         addr: SocketAddr,
     },
+    /// Relay admins: link a messenger app to see stats and mail usage and run maintenance.
+    #[command(subcommand)]
+    Admin(AdminCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminCommand {
+    /// Make a one-time invite: open the link (or scan the QR code) in your messenger app.
+    Invite {
+        /// A name for the device, shown in the admin list.
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Print the link only (no QR code).
+        #[arg(long)]
+        no_qr: bool,
+    },
+    /// List admins and pending invites.
+    List,
+    /// Remove an admin (at least 8 hex characters of its id).
+    Revoke { id: String },
+    /// Show the newest audit log entries.
+    Audit {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 fn main() -> ExitCode {
@@ -98,6 +123,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Command::Healthcheck { addr }) => healthcheck(addr),
+        Some(Command::Admin(ref c)) => {
+            let cfg = load_config(&cli)?;
+            admin(&cfg, c)
+        }
         Some(Command::CheckConfig) => {
             let cfg = load_config(&cli)?;
             veasna_relay::cert::check_config_certs(&cfg)?;
@@ -122,6 +151,134 @@ fn run(cli: Cli) -> Result<()> {
                 relay.run_until_shutdown().await
             })
         }
+    }
+}
+
+fn admin(cfg: &Config, c: &AdminCommand) -> Result<()> {
+    use veasna_relay::admin::AdminStore;
+    let a = &cfg.endpoint.admin;
+    if !cfg.endpoint.enabled || !a.enabled {
+        bail!("relay admin needs [endpoint] enabled and [endpoint.admin] enabled (the default)");
+    }
+    let store = AdminStore::new(&a.dir, a.invite_minutes);
+    match c {
+        AdminCommand::Invite { label, no_qr } => {
+            let url = cfg
+                .endpoint
+                .public_url
+                .clone()
+                .context("[endpoint] public_url is not set: apps need it to reach this relay")?;
+            let key_file = &cfg.endpoint.secret_key_file;
+            if !key_file.exists() {
+                bail!(
+                    "{} is missing: start the relay once to create it",
+                    key_file.display()
+                );
+            }
+            let id = veasna_relay::endpoint::load_or_create_key(key_file)
+                .map(|k| k.public())
+                .with_context(|| format!("bad key in {}", key_file.display()))?;
+            let id_hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            let (code, expires) = store.create_invite(label)?;
+            store.audit("cli", "invite", "", label);
+            let link = veasna_mailbox::admin::invite_link(&url, &id_hex, &code);
+            if !no_qr {
+                print_qr(&link);
+            }
+            let mins = ((expires - now_ms()).max(0) + 59_999) / 60_000;
+            println!("{link}\n\nOpen this link (or scan the code) in your messenger app: Settings, Relays,");
+            println!("\"Link a relay I run\". It works once and expires in {mins} minutes.");
+            println!("Admins see stats and each account's mail usage, never message content.");
+            Ok(())
+        }
+        AdminCommand::List => {
+            let admins = store.admins();
+            if admins.is_empty() {
+                println!("no admins yet: run `veasna-relay admin invite`");
+            }
+            for x in admins {
+                println!(
+                    "{}  {:<24} added {}  last used {}",
+                    x.id,
+                    if x.label.is_empty() { "-" } else { &x.label },
+                    when(Some(x.added_ms)),
+                    when(x.last_used_ms)
+                );
+            }
+            store.prune_invites();
+            let pending = std::fs::read_dir(a.dir.join("invites"))
+                .map(|r| r.count())
+                .unwrap_or(0);
+            if pending > 0 {
+                println!("{pending} invite(s) waiting to be redeemed");
+            }
+            Ok(())
+        }
+        AdminCommand::Revoke { id } => {
+            let gone = store.revoke(id)?;
+            store.audit("cli", "revoke", &gone, "");
+            println!("revoked {gone}");
+            Ok(())
+        }
+        AdminCommand::Audit { limit } => {
+            let mut v = store.audit_tail(*limit, None);
+            v.reverse();
+            for e in v {
+                println!(
+                    "{}  {:<12} {:<16} {} {}",
+                    when(Some(e.at_ms)),
+                    &e.admin[..e.admin.len().min(12)],
+                    e.action,
+                    e.target,
+                    e.detail
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A time as UTC `YYYY-MM-DD HH:MM`.
+fn when(ms: Option<i64>) -> String {
+    let Some(ms) = ms else { return "never".into() };
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+fn print_qr(text: &str) {
+    use qrcode::{EcLevel, QrCode, render::unicode::Dense1x2};
+    match QrCode::with_error_correction_level(text, EcLevel::L) {
+        Ok(code) => println!(
+            "{}",
+            code.render::<Dense1x2>()
+                .dark_color(Dense1x2::Light)
+                .light_color(Dense1x2::Dark)
+                .quiet_zone(true)
+                .build()
+        ),
+        Err(e) => eprintln!("(no QR code: {e})"),
     }
 }
 
