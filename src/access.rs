@@ -137,6 +137,9 @@ pub struct RelayAccess {
     allowed: AtomicU64,
     denied: AtomicU64,
     over_capacity: AtomicU64,
+    /// Refusals at the connection limit per endpoint since it was last logged, and when that was:
+    /// a client that keeps reconnecting is named at most once a minute (operators can find it).
+    refused_log: Mutex<HashMap<EndpointId, (u64, std::time::Instant)>>,
     /// Trust `X-Forwarded-For` (set by our own front or a proxy the operator runs).
     trust_forwarded: AtomicBool,
 }
@@ -153,6 +156,7 @@ impl RelayAccess {
             allowed: AtomicU64::new(0),
             denied: AtomicU64::new(0),
             over_capacity: AtomicU64::new(0),
+            refused_log: Mutex::new(HashMap::new()),
             trust_forwarded: AtomicBool::new(false),
         }
     }
@@ -248,9 +252,13 @@ impl RelayAccess {
         if (self.caps.max_total != 0 && live.total >= self.caps.max_total)
             || (self.caps.max_per_endpoint != 0 && mine >= self.caps.max_per_endpoint)
         {
+            let total = live.total;
             drop(live);
             self.over_capacity.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(endpoint = %id.fmt_short(), "denied: connection limit reached");
+            if let Some(n) = self.note_refused(id) {
+                tracing::info!(endpoint = %id, live = mine, total, refused = n, "endpoint keeps hitting the connection limit");
+            }
             return Access::Deny {
                 reason: Some("relay connection limit reached".into()),
             };
@@ -260,6 +268,26 @@ impl RelayAccess {
         drop(live);
         self.allowed.fetch_add(1, Ordering::Relaxed);
         Access::Allow
+    }
+
+    /// Counts a refusal at the connection limit; returns how many there were since the last
+    /// note when this endpoint is due to be logged again (first time, then once a minute).
+    fn note_refused(&self, id: EndpointId) -> Option<u64> {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+        let now = std::time::Instant::now();
+        let mut log = self.refused_log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.len() > 10_000 {
+            log.retain(|_, (_, at)| now.duration_since(*at) < EVERY);
+        }
+        let entry = log.entry(id).or_insert((0, now - EVERY));
+        entry.0 += 1;
+        if now.duration_since(entry.1) >= EVERY {
+            let n = entry.0;
+            *entry = (0, now);
+            Some(n)
+        } else {
+            None
+        }
     }
 
     /// Releases one admitted connection.
@@ -409,5 +437,21 @@ mod tests {
         assert_eq!(acc.client_ip(&a), Some("203.0.113.9".parse().unwrap()));
         acc.release(a);
         assert_eq!(acc.client_ip(&a), None, "forgotten when the endpoint leaves");
+    }
+
+    #[test]
+    fn a_reconnecting_endpoint_is_named_once_a_minute() {
+        let acc = RelayAccess::new(
+            AccessMode::Open,
+            Arc::new(EndpointList::default()),
+            ConnectionCaps {
+                max_total: 0,
+                max_per_endpoint: 1,
+            },
+        );
+        let a = SecretKey::generate().public();
+        assert_eq!(acc.note_refused(a), Some(1), "first refusal is logged");
+        assert_eq!(acc.note_refused(a), None);
+        assert_eq!(acc.note_refused(a), None);
     }
 }
