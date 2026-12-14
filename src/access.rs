@@ -9,7 +9,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -96,6 +96,9 @@ impl EndpointList {
     }
 }
 
+/// The answer to a connection over the limit (held back by [`tarpit_delay`] when it repeats).
+const LIMIT_REASON: &str = "relay connection limit reached";
+
 /// Connection caps. `0` means unlimited.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConnectionCaps {
@@ -140,6 +143,10 @@ pub struct RelayAccess {
     /// Refusals at the connection limit per endpoint since it was last logged, and when that was:
     /// a client that keeps reconnecting is named at most once a minute (operators can find it).
     refused_log: Mutex<HashMap<EndpointId, (u64, std::time::Instant)>>,
+    /// Strikes per endpoint refused at the connection limit, and when the last one was.
+    strikes: Mutex<HashMap<EndpointId, (u32, std::time::Instant)>>,
+    /// Refusals being held back right now (see [`tarpit_delay`]).
+    held: AtomicUsize,
     /// Trust `X-Forwarded-For` (set by our own front or a proxy the operator runs).
     trust_forwarded: AtomicBool,
 }
@@ -157,6 +164,8 @@ impl RelayAccess {
             denied: AtomicU64::new(0),
             over_capacity: AtomicU64::new(0),
             refused_log: Mutex::new(HashMap::new()),
+            strikes: Mutex::new(HashMap::new()),
+            held: AtomicUsize::new(0),
             trust_forwarded: AtomicBool::new(false),
         }
     }
@@ -260,7 +269,7 @@ impl RelayAccess {
                 tracing::info!(endpoint = %id, live = mine, total, refused = n, "endpoint keeps hitting the connection limit");
             }
             return Access::Deny {
-                reason: Some("relay connection limit reached".into()),
+                reason: Some(LIMIT_REASON.into()),
             };
         }
         live.total += 1;
@@ -317,9 +326,81 @@ impl RelayAccess {
     }
 }
 
+/// A strike older than this is forgotten: an endpoint that stays under the limit for a while
+/// starts again from no delay.
+const STRIKE_MEMORY: std::time::Duration = std::time::Duration::from_secs(300);
+/// At most this many refusals are held back at once; past that, they are answered at once.
+const MAX_HELD: usize = 256;
+
+/// How long a refusal at the connection limit is held back before it is sent, by how many times
+/// in a row the endpoint was refused. A device that reconnects in a loop (an old app with
+/// several endpoints on one key) waits for each answer before it tries again, so holding the
+/// answer slows it to about one try per endpoint every 30 s. The first few refusals go at once.
+pub fn tarpit_delay(strikes: u32) -> std::time::Duration {
+    let secs = match strikes {
+        0..=3 => 0,
+        4..=7 => 2,
+        8..=15 => 5,
+        16..=31 => 10,
+        32..=63 => 20,
+        _ => 30,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+impl RelayAccess {
+    /// Counts one refusal of `id` at the connection limit and returns its strikes so far.
+    fn strike(&self, id: EndpointId, now: std::time::Instant) -> u32 {
+        let mut s = self.strikes.lock().unwrap_or_else(|p| p.into_inner());
+        if s.len() > 10_000 {
+            s.retain(|_, (_, at)| now.duration_since(*at) < STRIKE_MEMORY);
+        }
+        let e = s.entry(id).or_insert((0, now));
+        if now.duration_since(e.1) >= STRIKE_MEMORY {
+            e.0 = 0;
+        }
+        e.0 = e.0.saturating_add(1);
+        e.1 = now;
+        e.0
+    }
+
+    /// The hold for a refusal with `strikes`, or none when [`MAX_HELD`] are held already.
+    fn take_hold(&self, strikes: u32) -> Option<HeldRefusal<'_>> {
+        let d = tarpit_delay(strikes);
+        if d.is_zero() {
+            return None;
+        }
+        if self.held.fetch_add(1, Ordering::AcqRel) >= MAX_HELD {
+            self.held.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(HeldRefusal { acc: self, delay: d })
+    }
+}
+
+/// One refusal held back; the slot is given back however the wait ends.
+struct HeldRefusal<'a> {
+    acc: &'a RelayAccess,
+    delay: std::time::Duration,
+}
+
+impl Drop for HeldRefusal<'_> {
+    fn drop(&mut self) {
+        self.acc.held.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl AccessControl for RelayAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let a = self.admit(request.endpoint_id());
+        if let Access::Deny { reason } = &a
+            && reason.as_deref() == Some(LIMIT_REASON)
+        {
+            let strikes = self.strike(request.endpoint_id(), std::time::Instant::now());
+            if let Some(h) = self.take_hold(strikes) {
+                tokio::time::sleep(h.delay).await;
+            }
+        }
         if matches!(a, Access::Allow) {
             self.note_forwarded(request.endpoint_id(), request.headers());
         }
@@ -453,5 +534,56 @@ mod tests {
         assert_eq!(acc.note_refused(a), Some(1), "first refusal is logged");
         assert_eq!(acc.note_refused(a), None);
         assert_eq!(acc.note_refused(a), None);
+    }
+
+    #[test]
+    fn a_device_that_keeps_reconnecting_waits_longer_and_starts_over_later() {
+        let acc = RelayAccess::new(
+            AccessMode::Open,
+            Arc::new(EndpointList::default()),
+            ConnectionCaps {
+                max_total: 0,
+                max_per_endpoint: 1,
+            },
+        );
+        let a = SecretKey::generate().public();
+        let t0 = std::time::Instant::now();
+        let strikes: Vec<u32> = (0..40)
+            .map(|i| acc.strike(a, t0 + std::time::Duration::from_secs(i)))
+            .collect();
+        assert_eq!(strikes[0], 1);
+        assert!(
+            tarpit_delay(strikes[2]).is_zero(),
+            "the first refusals go at once"
+        );
+        assert_eq!(tarpit_delay(strikes[39]), std::time::Duration::from_secs(20));
+        assert_eq!(
+            tarpit_delay(1000),
+            std::time::Duration::from_secs(30),
+            "at most 30 s"
+        );
+        // Quiet for five minutes: back to no delay.
+        let later = t0 + std::time::Duration::from_secs(40) + STRIKE_MEMORY;
+        assert_eq!(acc.strike(a, later), 1);
+        assert!(acc.take_hold(1).is_none(), "nothing held at first");
+    }
+
+    #[test]
+    fn held_refusals_are_capped_and_given_back() {
+        let acc = RelayAccess::new(
+            AccessMode::Open,
+            Arc::new(EndpointList::default()),
+            ConnectionCaps::default(),
+        );
+        let holds: Vec<_> = (0..MAX_HELD)
+            .map(|_| acc.take_hold(100).expect("a slot"))
+            .collect();
+        assert!(
+            acc.take_hold(100).is_none(),
+            "past the cap a refusal goes at once"
+        );
+        drop(holds);
+        assert_eq!(acc.held.load(Ordering::Acquire), 0);
+        assert!(acc.take_hold(100).is_some());
     }
 }
