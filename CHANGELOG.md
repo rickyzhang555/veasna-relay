@@ -7,7 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 - iroh, iroh-relay, iroh-base and iroh-dns 1.7. Wire compatible: the relay still accepts relay
-  protocol v1/v2 from iroh 1.5 and 1.6 apps and v3 from 1.6+ apps; TLS stays X25519 (`tls-ring`).
+  protocol v1/v2 from iroh 1.5 and 1.6 apps and v3 from 1.6+ apps. TLS now prefers the post-quantum X25519MLKEM768 (the
+  `server` feature turns on `tls-ring-ml-kem`) and still accepts X25519 from older apps.
 - Admin `invite` action is limited: 3 unused invites per admin at a time (32 per relay) and 6 per
   hour; more get `rate_limited` and are not audited. Stops apps that invite their own devices
   from filling the audit log with "invite" lines.
