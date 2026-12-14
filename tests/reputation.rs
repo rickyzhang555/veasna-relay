@@ -137,6 +137,7 @@ async fn reputation_over_two_relays() {
         visitor: false,
         pq_key: String::new(),
         pq_sig: String::new(),
+        visibility: String::new(),
     })
     .await
     .unwrap();

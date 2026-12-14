@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Online status** (`presence_beat`, `presence_status`; issue #34, ImCloud nokor #155): devices (or a LAN agent passing several on) send signed `beat`s (active 6 min, away 32 min, offline at once) without holding a session; `status` answers online / away / offline / recently for up to 64 people, by the person's `visibility` (`public`, `contacts` with a contact pass, `none`), set with the new optional `register` field. Mesh relays ask peers one hop and keep answers 30 s. Only devices registered here in the last 14 days may beat; "last seen" of a mailbox unused 14 days is forgotten. Flood protection: per-device and per-endpoint budgets, strikes, escalating blocks (an hour, a day, a week). The crate gains `status`.
+
 - iroh, iroh-relay, iroh-base and iroh-dns 1.7. Wire compatible: the relay still accepts relay
   protocol v1/v2 from iroh 1.5 and 1.6 apps and v3 from 1.6+ apps. TLS now prefers the post-quantum X25519MLKEM768 (the
   `server` feature turns on `tls-ring-ml-kem`) and still accepts X25519 from older apps.

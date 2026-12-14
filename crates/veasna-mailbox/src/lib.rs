@@ -24,6 +24,7 @@ pub mod presence;
 pub mod proto;
 pub mod reputation;
 pub mod stamp;
+pub mod status;
 pub mod store;
 
 pub use cert::{DeviceCert, mailbox_tag, verify_device_cert};

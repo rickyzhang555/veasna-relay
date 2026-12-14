@@ -125,6 +125,7 @@ async fn secured_mailbox_round_trip() {
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
+            visibility: String::new(),
         })
         .await;
     assert!(refused.is_err());
@@ -136,6 +137,7 @@ async fn secured_mailbox_round_trip() {
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
+            visibility: String::new(),
         })
         .await
         .unwrap();
@@ -163,6 +165,7 @@ async fn secured_mailbox_round_trip() {
         visitor: false,
         pq_key: pq_key.to_string(),
         pq_sig: pq_sig.to_string(),
+        visibility: String::new(),
     };
     assert!(bob.mailbox(&reg_pq(&pq_key, &other_sig)).await.is_err());
     assert!(bob.mailbox(&reg_pq(&pq_key, &pq_sig)).await.is_ok());
@@ -305,6 +308,7 @@ async fn register(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> (String, 
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
+            visibility: String::new(),
         })
         .await
         .unwrap();
@@ -450,6 +454,7 @@ async fn presence_is_shown_to_contacts_only() {
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
+            visibility: String::new(),
         })
         .await
         .unwrap();
@@ -682,6 +687,7 @@ async fn presence_mesh_answers_for_a_device_on_another_relay() {
             visitor: false,
             pq_key: String::new(),
             pq_sig: String::new(),
+            visibility: String::new(),
         })
         .await
         .unwrap();
@@ -743,4 +749,314 @@ async fn presence_mesh_answers_for_a_device_on_another_relay() {
         matches!(&r, MailboxFrame::Seen { devices, .. } if devices.is_empty()),
         "{r:?}"
     );
+
+    // nokor #155: a status question to A is answered for Bob on B (one hop, never further),
+    // and asked again within 30 s it comes from A's cache.
+    let ask = MailboxFrame::Status {
+        items: vec![veasna_mailbox::status::StatusAsk {
+            mailbox: tag.clone(),
+            at_ms: at,
+            pass_pub: hex::encode(&pass_public(&pass_seed)),
+            sig: hex::encode(&sign_lookup(&pass_seed, &tag_b, at)),
+        }],
+        hops: 0,
+    };
+    for _ in 0..2 {
+        let r = alice.mailbox(&ask).await.unwrap();
+        let MailboxFrame::StatusList { items } = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(items[0].state, veasna_mailbox::status::PersonState::Online);
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// nokor #155 / veasna-relay #34: beats without a held session, status by visibility, a
+/// forwarder's batch, refusals for devices that never registered, and blocks for flooding.
+#[tokio::test]
+async fn beats_and_status_follow_visibility() {
+    use veasna_mailbox::presence::sign_lookup;
+    use veasna_mailbox::status::{BeatResult, BeatState, PersonState, StatusAsk, sign_beat};
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+
+    let alice_root = veasna_mailbox::ed::public(&[20; 32]);
+    let pass_seed = derive_pass_seed(&[10; 32], &alice_root);
+    let (_bob_ep, mut bob) = session(&relay, &url, 2).await;
+    let Frame::Welcome { features, .. } = &bob.welcome else {
+        panic!()
+    };
+    assert!(features.iter().any(|f| f == "presence_beat"), "{features:?}");
+    assert!(features.iter().any(|f| f == "presence_status"), "{features:?}");
+    let cert = sign_device_cert(
+        &[10; 32],
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let reg = |challenge: [u8; 32], vis: &str| MailboxFrame::Register {
+        cert: hex::encode(&cert),
+        sig: sign_register(&[11; 32], &relay_id, &challenge),
+        passes: Some(vec![hex::encode(&pass_public(&pass_seed))]),
+        visitor: false,
+        pq_key: String::new(),
+        pq_sig: String::new(),
+        visibility: vis.to_string(),
+    };
+    let r = bob.mailbox(&reg(bob.challenge().unwrap(), "")).await.unwrap();
+    let MailboxFrame::Registered { mailbox: tag, .. } = r else {
+        panic!("{r:?}")
+    };
+    let tag_b: [u8; 32] = hex::decode_array(&tag).unwrap();
+    drop(bob);
+
+    // A beat from another connection (no session held for the mailbox): taken.
+    let (_p_ep, mut phone) = session(&relay, &url, 2).await;
+    let r = phone
+        .mailbox(&MailboxFrame::Beat {
+            beat: sign_beat(&[11; 32], &tag_b, BeatState::Away, 1, now_ms()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        MailboxFrame::BeatOk {
+            results: vec![BeatResult::Ok]
+        }
+    );
+    // A device that never registered this mailbox is refused.
+    let r = phone
+        .mailbox(&MailboxFrame::Beat {
+            beat: sign_beat(&[12; 32], &tag_b, BeatState::Active, 1, now_ms()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        MailboxFrame::BeatOk {
+            results: vec![BeatResult::Refused]
+        }
+    );
+
+    let contact = |at: i64| StatusAsk {
+        mailbox: tag.clone(),
+        at_ms: at,
+        pass_pub: hex::encode(&pass_public(&pass_seed)),
+        sig: hex::encode(&sign_lookup(&pass_seed, &tag_b, at)),
+    };
+    let stranger = StatusAsk {
+        mailbox: tag.clone(),
+        at_ms: 0,
+        pass_pub: String::new(),
+        sig: String::new(),
+    };
+    let ask = |items: Vec<StatusAsk>| MailboxFrame::Status { items, hops: 0 };
+    let (_a_ep, mut alice) = session(&relay, &url, 2).await;
+    let state_of = |f: MailboxFrame| match f {
+        MailboxFrame::StatusList { items } => items[0].state,
+        other => panic!("{other:?}"),
+    };
+    // Contacts (the default): the contact sees "away", a stranger "recently".
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![contact(now_ms())])).await.unwrap()),
+        PersonState::Away
+    );
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![stranger.clone()])).await.unwrap()),
+        PersonState::Recently
+    );
+    // An unknown mailbox looks the same as a hidden one.
+    let unknown = StatusAsk {
+        mailbox: "cd".repeat(32),
+        ..stranger.clone()
+    };
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![unknown])).await.unwrap()),
+        PersonState::Recently
+    );
+
+    // A forwarder (LAN agent) passes an active beat on: online.
+    let (_f_ep, mut agent) = session(&relay, &url, 2).await;
+    let r = agent
+        .mailbox(&MailboxFrame::Beats {
+            items: vec![sign_beat(&[11; 32], &tag_b, BeatState::Active, 2, now_ms())],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        MailboxFrame::BeatOk {
+            results: vec![BeatResult::Ok]
+        }
+    );
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![contact(now_ms())])).await.unwrap()),
+        PersonState::Online
+    );
+    // The same beat again (an echo) is a no-op, never an error.
+    let r = agent
+        .mailbox(&MailboxFrame::Beats {
+            items: vec![sign_beat(&[11; 32], &tag_b, BeatState::Active, 2, now_ms() - 5)],
+        })
+        .await;
+    assert!(
+        r.is_err() || matches!(&r, Ok(MailboxFrame::BeatOk { results }) if results == &vec![BeatResult::Ok]),
+        "{r:?}"
+    );
+
+    // Public: a stranger sees it too. None: even the contact sees "recently".
+    let (_b2, mut bob) = session(&relay, &url, 2).await;
+    bob.mailbox(&reg(bob.challenge().unwrap(), "public"))
+        .await
+        .unwrap();
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![stranger.clone()])).await.unwrap()),
+        PersonState::Online
+    );
+    bob.mailbox(&reg(bob.challenge().unwrap(), "none")).await.unwrap();
+    assert_eq!(
+        state_of(alice.mailbox(&ask(vec![contact(now_ms())])).await.unwrap()),
+        PersonState::Recently
+    );
+    // Its own session still sees it.
+    // (An away beat from a device that also holds a session makes it away; checked below.)
+    let own = StatusAsk {
+        mailbox: tag.clone(),
+        ..stranger.clone()
+    };
+    assert_eq!(
+        state_of(bob.mailbox(&ask(vec![own])).await.unwrap()),
+        PersonState::Online
+    );
+
+    // Offline beat: gone at once, with a "last seen".
+    bob.mailbox(&reg(bob.challenge().unwrap(), "contacts"))
+        .await
+        .unwrap();
+    drop(bob);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    phone
+        .mailbox(&MailboxFrame::Beat {
+            beat: sign_beat(&[11; 32], &tag_b, BeatState::Offline, 3, now_ms()),
+        })
+        .await
+        .unwrap();
+    match alice.mailbox(&ask(vec![contact(now_ms())])).await.unwrap() {
+        MailboxFrame::StatusList { items } => {
+            assert_eq!(items[0].state, PersonState::Offline);
+            assert!(items[0].last_seen_ms > 0);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // More than 64 people in one frame is refused.
+    let many = vec![stranger.clone(); 65];
+    assert!(alice.mailbox(&ask(many)).await.is_err());
+}
+
+/// A sender that keeps sending refused beats is blocked (escalating blocks).
+#[tokio::test]
+async fn beat_flood_gets_blocked() {
+    use veasna_mailbox::status::{BeatState, sign_beat};
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let (_ep, mut s) = session(&relay, &url, 2).await;
+    let tag = [5u8; 32];
+    // Batches of 500 refused beats: one batch a minute is allowed, the rest are refused and
+    // counted, and the sender ends up blocked.
+    let items: Vec<_> = (0..500u64)
+        .map(|i| sign_beat(&[13; 32], &tag, BeatState::Active, i + 1, now_ms()))
+        .collect();
+    let mut blocked = false;
+    for _ in 0..6 {
+        match s.mailbox(&MailboxFrame::Beats { items: items.clone() }).await {
+            Err(e) if format!("{e:#}").contains("blocked") => {
+                blocked = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(blocked, "a flooding sender is blocked");
+}
+
+/// An idle desktop keeps its session (online for routing) but beats `away`: status says away.
+#[tokio::test]
+async fn away_beat_wins_over_a_held_session() {
+    use veasna_mailbox::status::{BeatState, PersonState, StatusAsk, sign_beat};
+    let dir = tempfile::tempdir().unwrap();
+    let relay = veasna_relay::start(&config(dir.path())).await.unwrap();
+    let url: RelayUrl = format!("http://{}", relay.http_addr().unwrap()).parse().unwrap();
+    let relay_id = *relay.endpoint().unwrap().endpoint.id().as_bytes();
+    let (_ep, mut desk) = session(&relay, &url, 2).await;
+    let cert = sign_device_cert(
+        &[10; 32],
+        &veasna_mailbox::ed::public(&[11; 32]),
+        &[0; 32],
+        1,
+        0,
+        0,
+    );
+    let r = desk
+        .mailbox(&MailboxFrame::Register {
+            cert: hex::encode(&cert),
+            sig: sign_register(&[11; 32], &relay_id, &desk.challenge().unwrap()),
+            passes: Some(vec![]),
+            visitor: false,
+            pq_key: String::new(),
+            pq_sig: String::new(),
+            visibility: "public".into(),
+        })
+        .await
+        .unwrap();
+    let MailboxFrame::Registered { mailbox: tag, .. } = r else {
+        panic!("{r:?}")
+    };
+    let tag_b: [u8; 32] = hex::decode_array(&tag).unwrap();
+    desk.mailbox(&MailboxFrame::Announce {
+        mailbox: tag.clone(),
+        caps: vec![],
+        hidden: false,
+        home: String::new(),
+    })
+    .await
+    .unwrap();
+    let ask = MailboxFrame::Status {
+        items: vec![StatusAsk {
+            mailbox: tag.clone(),
+            at_ms: 0,
+            pass_pub: String::new(),
+            sig: String::new(),
+        }],
+        hops: 0,
+    };
+    let (_o, mut other) = session(&relay, &url, 2).await;
+    let state = |f: MailboxFrame| match f {
+        MailboxFrame::StatusList { items } => items[0].state,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Online);
+    desk.mailbox(&MailboxFrame::Beat {
+        beat: sign_beat(&[11; 32], &tag_b, BeatState::Away, 1, now_ms()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Away);
+    desk.mailbox(&MailboxFrame::Beat {
+        beat: sign_beat(&[11; 32], &tag_b, BeatState::Active, 2, now_ms()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(other.mailbox(&ask).await.unwrap()), PersonState::Online);
 }

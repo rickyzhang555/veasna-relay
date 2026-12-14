@@ -9,6 +9,7 @@ use crate::{
     pass::MailPass,
     presence::SeenDevice,
     stamp::TransitStamp,
+    status::{Beat, BeatResult, StatusAnswer, StatusAsk},
     store::OpenTicket,
 };
 
@@ -83,6 +84,10 @@ pub enum MailboxFrame {
         pq_key: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pq_sig: String,
+        /// `presence_status` (nokor #155): who may see this person's status: `public`,
+        /// `contacts` (the default) or `none`. Empty keeps what an earlier registration set.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        visibility: String,
     },
     Registered {
         mailbox: String,
@@ -201,6 +206,29 @@ pub enum MailboxFrame {
     Seen {
         mailbox: String,
         devices: Vec<SeenDevice>,
+    },
+    /// `presence_beat` (nokor #155): one signed beat, sent by the device itself.
+    Beat {
+        beat: Beat,
+    },
+    /// `presence_beat`: signed beats of several devices, passed on by a forwarder (a LAN agent).
+    /// At most [`crate::status::MAX_BATCH`].
+    Beats {
+        items: Vec<Beat>,
+    },
+    /// One result per beat, in order.
+    BeatOk {
+        results: Vec<BeatResult>,
+    },
+    /// `presence_status` (nokor #155): how these people are (at most
+    /// [`crate::status::MAX_STATUS`]). `hops`: 1 when a mesh relay asks a peer.
+    Status {
+        items: Vec<StatusAsk>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        hops: u8,
+    },
+    StatusList {
+        items: Vec<StatusAnswer>,
     },
 }
 

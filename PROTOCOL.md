@@ -336,6 +336,47 @@ beside the single `relay`, which stays for older apps:
 - pkarr (iroh's DNS record) still publishes the **home relay only**, as iroh does. The second
   relay reaches apps through hints and presence answers.
 
+### Online status (`presence_beat`, `presence_status`)
+
+Offered with the mailbox (ImCloud nokor #155, veasna-relay #34). It shows a person as **online,
+away or last seen** without the device holding a session open, so a phone that only wakes now and
+then, or a LAN agent passing its members' status on, keeps it. Session presence (above) stays as
+it is and counts as online.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"register",…,"visibility":"contacts"}` | New optional field: who may see this person's status: `public`, `contacts` (default) or `none`. Empty keeps the earlier value |
+| client → relay | `{"t":"beat","beat":{"mailbox","device","state","seq","at_ms","sig"}}` | One beat from the device itself. `state`: `active`, `away` or `offline`. `sig` = Ed25519 by the **device key** over `"veasna-presence-beat-v1\0" ‖ mailbox tag (32) ‖ device (32) ‖ state (1: active 1, away 2, offline 3) ‖ seq (8 BE) ‖ at_ms (8 BE)` |
+| client → relay | `{"t":"beats","items":[beat,…]}` | Beats of several devices passed on by a forwarder (a LAN agent): at most 500 a frame and 2 frames a minute per sender. The relay notes the device as reachable through the forwarder, not through itself |
+| relay → client | `{"t":"beat_ok","results":["ok","ignored","refused",…]}` | One result per beat. `ok` also for a repeat (nothing changes); `ignored`: over the device's budget; `refused`: bad signature, `at_ms` more than 10 min old or 2 min ahead, or a device that didn't register this mailbox here in the last 14 days |
+| client → relay | `{"t":"status","items":[{"mailbox","at_ms","pass_pub","sig"}]}` | How these people are (at most 64). `pass_pub` + `sig` as for a presence `lookup` (a contact pass over the tag and `at_ms`), needed for `contacts` |
+| relay → client | `{"t":"status_list","items":[{"mailbox","state","last_seen_ms"}]}` | `state`: `online`, `away`, `offline` or `recently`. `last_seen_ms` is 0 with `recently` |
+
+Rules (defaults):
+
+- A beat counts **6 minutes** (`active`) or **32 minutes** (`away`) from when the relay takes it;
+  `offline` ends it at once. Apps beat every 5 minutes when active and every 15 when away, plus on
+  each change. The highest `seq` per device wins: a repeated or late beat changes nothing and costs
+  no budget. A device with a live announced session counts as online whatever its beats say.
+- A person's state is the best of their devices; `last_seen_ms` is when they were last online here
+  (kept across restarts, written at most once a minute).
+- Who gets a real answer: their own sessions always; anyone for `public`; a contact with a valid
+  pass signature for `contacts`; nobody else for `none`. Everyone else, and an unknown mailbox,
+  gets `recently`, so nobody learns whether a mailbox exists.
+- Mesh relays ask their presence peers (`"hops":1`, never forwarded again) about people they
+  can't show online themselves, and keep each peer answer **30 s** per (mailbox, pass). Relays
+  never send beats or status to each other on their own: only answers to questions.
+- **14 days:** only devices that registered the mailbox here in the last 14 days may beat, and a
+  mailbox unused that long forgets its "last seen". (Passes stay with the mailbox: they also
+  guard mail, which lives as long as the mailbox does.)
+- **Flood protection:** 4 beats a minute per device (`offline` always taken); 120 status
+  questions a minute per asking endpoint plus the presence lookup budget per pass; refused or
+  over-budget beats and status questions count as strikes. More than 600 strikes in an hour block
+  the endpoint (and, at 4×, its IP) for an hour, then a day, then a week; a clean week starts
+  over. Blocked senders get `blocked` for these frames only.
+- Nothing here can loop: beats go one way (device or forwarder → relay) and are never passed on;
+  a status question goes at most one hop between listed peers; an answer never causes a question.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:

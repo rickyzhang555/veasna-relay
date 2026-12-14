@@ -137,6 +137,44 @@ impl PresenceMesh {
         Err(anyhow!("unreachable"))
     }
 
+    /// Forwards a `status` question (`hops: 1`, never forwarded again) to every peer at once and
+    /// gathers their answers within [`PEER_WAIT`]. Each peer checks the asker's passes against its
+    /// own registrations, so this relay learns nothing it couldn't ask itself.
+    pub async fn status(
+        self: &Arc<Self>,
+        items: &[veasna_mailbox::status::StatusAsk],
+    ) -> Vec<veasna_mailbox::status::StatusAnswer> {
+        let frame = match serde_json::to_value(MailboxFrame::Status {
+            items: items.to_vec(),
+            hops: 1,
+        }) {
+            Ok(f) => f,
+            Err(_) => return Vec::new(),
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..self.peers.len() {
+            let me = self.clone();
+            let frame = frame.clone();
+            tasks.spawn(async move {
+                let p = &me.peers[i];
+                match tokio::time::timeout(PEER_WAIT, me.ask(p, &frame)).await {
+                    Ok(Ok(v)) => match serde_json::from_value::<MailboxFrame>(v) {
+                        Ok(MailboxFrame::StatusList { items }) => items,
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                }
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(r) = tasks.join_next().await {
+            if let Ok(items) = r {
+                out.extend(items);
+            }
+        }
+        out
+    }
+
     /// Forwards a contact's lookup (`hops: 1`) to every peer at once and gathers what they have
     /// online within [`PEER_WAIT`]. Each device names the peer it is online at (`relay`).
     pub async fn lookup(

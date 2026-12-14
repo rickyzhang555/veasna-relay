@@ -92,6 +92,8 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
         f.push("mailbox".into());
         f.push("intro".into());
         f.push("presence".into());
+        f.push("presence_beat".into());
+        f.push("presence_status".into());
         if assist {
             f.push("assist".into());
         }
@@ -487,7 +489,19 @@ pub struct MailboxService {
     mesh_peers: HashSet<String>,
     /// Counters since start, for admins' stats.
     pub counters: MailCounters,
+    /// Online status without sessions (`presence_beat`, nokor #155), in memory only.
+    beats: Mutex<veasna_mailbox::status::Beats>,
+    /// Escalating blocks for senders that flood beats or status questions.
+    penalty: Mutex<veasna_mailbox::status::Penalty>,
+    /// `presence_status` mesh answers, 30 s per (mailbox, asker's pass).
+    status_cache: Mutex<std::collections::HashMap<String, (i64, veasna_mailbox::status::StatusAnswer)>>,
 }
+
+/// Strikes an hour (refused or over-budget beats, status questions over budget) before a sender
+/// is blocked: an hour, then a day, then a week.
+const STATUS_STRIKES_PER_HOUR: u32 = 600;
+/// How long a mesh relay keeps a peer's status answer.
+const STATUS_CACHE_MS: i64 = 30_000;
 
 /// Mailbox counters since start (admins' stats; counts only).
 #[derive(Debug, Default)]
@@ -555,6 +569,9 @@ impl MailboxService {
             mesh_peers: mesh.as_ref().map(|m| m.peer_ids()).unwrap_or_default(),
             mesh,
             counters: MailCounters::default(),
+            beats: Mutex::new(Default::default()),
+            penalty: Mutex::new(Default::default()),
+            status_cache: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -584,6 +601,275 @@ impl MailboxService {
     /// A session ended: its devices are no longer online here.
     pub fn session_ended(&self, session: u64) {
         self.presence().withdraw_session(session);
+    }
+
+    fn beats(&self) -> std::sync::MutexGuard<'_, veasna_mailbox::status::Beats> {
+        self.beats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn penalty(&self) -> std::sync::MutexGuard<'_, veasna_mailbox::status::Penalty> {
+        self.penalty.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Devices with a live beat (status pages).
+    pub fn beating_devices(&self) -> usize {
+        self.beats().live_devices(now_ms())
+    }
+
+    /// Whether this sender (endpoint, and IP when known) is blocked for flooding.
+    fn flood_blocked(&self, sender: &str, ip: Option<std::net::IpAddr>, now: i64) -> bool {
+        let p = self.penalty();
+        p.blocked(&format!("ep:{sender}"), now) || ip.is_some_and(|ip| p.blocked(&format!("ip:{ip}"), now))
+    }
+
+    /// One strike against the sender (and its IP); logs when it gets blocked.
+    fn strike(&self, sender: &str, ip: Option<std::net::IpAddr>, n: u32, now: i64) {
+        let mut p = self.penalty();
+        for _ in 0..n {
+            if p.strike(&format!("ep:{sender}"), STATUS_STRIKES_PER_HOUR, now) {
+                tracing::info!(peer = %&sender[..8.min(sender.len())], "presence: sender blocked for flooding");
+            }
+            if let Some(ip) = ip {
+                p.strike(&format!("ip:{ip}"), STATUS_STRIKES_PER_HOUR * 4, now);
+            }
+        }
+    }
+
+    /// Takes beats (`presence_beat`). `via`: the forwarder's endpoint for a `beats` batch, empty
+    /// for a device's own `beat`. Each beat's device must have registered its mailbox here in
+    /// the last 14 days. Nothing is passed on.
+    fn take_beats(
+        &self,
+        items: &[veasna_mailbox::status::Beat],
+        via: &str,
+        sender: &str,
+        ip: Option<std::net::IpAddr>,
+    ) -> serde_json::Value {
+        use veasna_mailbox::status::{BATCHES_PER_MINUTE, BeatResult, MAX_BATCH};
+        let now = now_ms();
+        if self.flood_blocked(sender, ip, now) {
+            self.counters.note_refusal("presence_blocked");
+            return err("blocked", "too many presence frames; try again later");
+        }
+        if items.len() > MAX_BATCH
+            || (!via.is_empty()
+                && !self
+                    .beats()
+                    .allow(&format!("batch:{sender}"), BATCHES_PER_MINUTE, now))
+        {
+            self.strike(sender, ip, 10, now);
+            return err("rate_limited", "too many beats; send at most one batch a minute");
+        }
+        let mut results = Vec::with_capacity(items.len());
+        let mut strikes = 0u32;
+        for b in items {
+            let ok_dev = self.lock().may_beat(&b.mailbox, &b.device, now);
+            let r = if ok_dev {
+                self.beats().apply(b, via, now)
+            } else {
+                BeatResult::Refused
+            };
+            if r == BeatResult::Ok && b.state != veasna_mailbox::status::BeatState::Offline {
+                self.lock().note_online(&b.mailbox, now);
+            }
+            if r != BeatResult::Ok {
+                strikes += 1;
+            }
+            results.push(r);
+        }
+        if strikes > 0 {
+            self.strike(sender, ip, strikes, now);
+        }
+        serde_json::to_value(MailboxFrame::BeatOk { results }).unwrap_or_default()
+    }
+
+    /// The status of one person as this relay knows it, for an asker this relay may answer:
+    /// `own` (a mailbox registered in this session), a valid contact pass, or anyone for a
+    /// `public` mailbox. Everything else, and an unknown mailbox, is `recently`.
+    fn status_local(
+        &self,
+        a: &veasna_mailbox::status::StatusAsk,
+        own: bool,
+        now: i64,
+    ) -> veasna_mailbox::status::StatusAnswer {
+        use veasna_mailbox::status::{PersonState, StatusAnswer, Visibility};
+        let tag = a.mailbox.trim().to_lowercase();
+        let hidden = StatusAnswer {
+            mailbox: tag.clone(),
+            state: PersonState::Recently,
+            last_seen_ms: 0,
+        };
+        let (vis, last_online, passes_ok) = {
+            let s = self.lock();
+            let Some(b) = s.mailbox(&tag) else {
+                return hidden;
+            };
+            let pass = a.pass_pub.trim().to_lowercase();
+            (
+                b.visibility,
+                b.last_online_ms,
+                !pass.is_empty() && b.passes.contains(&pass),
+            )
+        };
+        let allowed = own
+            || match vis {
+                Visibility::Public => true,
+                Visibility::None => false,
+                Visibility::Contacts => {
+                    passes_ok
+                        && (now - a.at_ms).abs() <= veasna_mailbox::presence::LOOKUP_SKEW_MS
+                        && match (
+                            mhex::decode_array::<32>(&tag),
+                            mhex::decode_array::<32>(a.pass_pub.trim()),
+                            mhex::decode_array::<64>(a.sig.trim()),
+                        ) {
+                            (Some(t), Some(pk), Some(sig)) => {
+                                veasna_mailbox::presence::verify_lookup(&pk, &t, a.at_ms, &sig)
+                            }
+                            _ => false,
+                        }
+                }
+            };
+        if !allowed {
+            return hidden;
+        }
+        // A device holding a session counts as online, unless its own latest beat says it is
+        // away (an idle desktop keeps its session) or went offline.
+        let session_state = {
+            let seen = self.presence().seen(&tag, now);
+            let beats = self.beats();
+            seen.iter()
+                .map(|d| match beats.device_state(&tag, &d.device, now) {
+                    Some(veasna_mailbox::status::BeatState::Away) => PersonState::Away,
+                    Some(veasna_mailbox::status::BeatState::Offline) => PersonState::Offline,
+                    _ => PersonState::Online,
+                })
+                .fold(PersonState::Offline, |a, b| {
+                    let r = |s: PersonState| match s {
+                        PersonState::Online => 3,
+                        PersonState::Away => 2,
+                        PersonState::Offline => 1,
+                        PersonState::Recently => 0,
+                    };
+                    if r(b) > r(a) { b } else { a }
+                })
+        };
+        let (beat_state, beat_last) = self.beats().state(&tag, now);
+        if session_state == PersonState::Away && beat_state != PersonState::Online {
+            return StatusAnswer {
+                mailbox: tag,
+                state: PersonState::Away,
+                last_seen_ms: beat_last.max(last_online.min(beat_last.max(1))),
+            };
+        }
+        let session_online = session_state == PersonState::Online;
+        if session_online {
+            self.lock().note_online(&tag, now);
+            return StatusAnswer {
+                mailbox: tag,
+                state: PersonState::Online,
+                last_seen_ms: now,
+            };
+        }
+        let last = beat_last.max(last_online);
+        StatusAnswer {
+            mailbox: tag,
+            state: beat_state,
+            last_seen_ms: last,
+        }
+    }
+
+    /// Answers a `status` frame. A mesh relay asks its peers (`hops: 1`, never further) about
+    /// people it has no better answer for, keeping each peer answer 30 s.
+    async fn status(
+        &self,
+        items: Vec<veasna_mailbox::status::StatusAsk>,
+        hops: u8,
+        own: &HashSet<String>,
+        sender: &str,
+        ip: Option<std::net::IpAddr>,
+    ) -> serde_json::Value {
+        use veasna_mailbox::status::{MAX_STATUS, PersonState, STATUS_PER_MINUTE};
+        let now = now_ms();
+        if self.flood_blocked(sender, ip, now) {
+            return err("blocked", "too many presence frames; try again later");
+        }
+        let from_peer = self.mesh_peers.contains(&sender.to_lowercase());
+        if items.len() > MAX_STATUS {
+            self.strike(sender, ip, 10, now);
+            return err("invalid", "at most 64 people a frame");
+        }
+        if !from_peer {
+            let mut b = self.beats();
+            for _ in 0..items.len() {
+                if !b.allow(&format!("status:{sender}"), STATUS_PER_MINUTE, now) {
+                    drop(b);
+                    self.strike(sender, ip, 1, now);
+                    return err("rate_limited", "too many status questions; try again in a minute");
+                }
+            }
+        }
+        // The per-pass budget of presence lookups applies here too.
+        for a in &items {
+            let pass = a.pass_pub.trim().to_lowercase();
+            if !pass.is_empty() && !self.presence().allow(&format!("pass:{pass}"), now) {
+                return err("rate_limited", "too many status questions; try again in a minute");
+            }
+        }
+        let mut answers: Vec<_> = items
+            .iter()
+            .map(|a| self.status_local(a, own.contains(&a.mailbox.trim().to_lowercase()), now))
+            .collect();
+        if hops == 0
+            && let Some(mesh) = self.mesh.clone()
+        {
+            let mut ask = Vec::new();
+            for (i, a) in items.iter().enumerate() {
+                if answers[i].state == PersonState::Online {
+                    continue;
+                }
+                let key = format!(
+                    "{}|{}",
+                    a.mailbox.trim().to_lowercase(),
+                    a.pass_pub.trim().to_lowercase()
+                );
+                let cached = {
+                    let c = self.status_cache.lock().unwrap_or_else(|p| p.into_inner());
+                    c.get(&key)
+                        .filter(|(t, _)| now - *t < STATUS_CACHE_MS)
+                        .map(|(_, v)| v.clone())
+                };
+                match cached {
+                    Some(v) => answers[i] = PersonState::best(answers[i].clone(), v),
+                    None => ask.push((i, key, a.clone())),
+                }
+            }
+            if !ask.is_empty() {
+                let frames: Vec<_> = ask.iter().map(|(_, _, a)| a.clone()).collect();
+                let got = mesh.status(&frames).await;
+                let mut c = self.status_cache.lock().unwrap_or_else(|p| p.into_inner());
+                c.retain(|_, (t, _)| now - *t < STATUS_CACHE_MS);
+                for (i, key, a) in ask {
+                    let v = got
+                        .iter()
+                        .filter(|g| g.mailbox == a.mailbox.trim().to_lowercase())
+                        .cloned()
+                        .fold(
+                            veasna_mailbox::status::StatusAnswer {
+                                mailbox: a.mailbox.trim().to_lowercase(),
+                                state: PersonState::Recently,
+                                last_seen_ms: 0,
+                            },
+                            PersonState::best,
+                        );
+                    if c.len() < 100_000 {
+                        c.insert(key, (now, v.clone()));
+                    }
+                    answers[i] = PersonState::best(answers[i].clone(), v);
+                }
+            }
+        }
+        serde_json::to_value(MailboxFrame::StatusList { items: answers }).unwrap_or_default()
     }
 
     /// Answers a presence lookup. `own`: the mailbox was registered in this session (no pass
@@ -692,6 +978,12 @@ impl MailboxService {
     fn prune_and_save(&self) {
         self.lock().prune(now_ms());
         self.presence().prune(now_ms());
+        self.beats().prune(now_ms());
+        self.penalty().prune(now_ms());
+        self.status_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, (t, _)| now_ms() - *t < STATUS_CACHE_MS);
         self.save();
     }
 
@@ -1078,7 +1370,12 @@ async fn serve_session(
         };
         // Presence (nokor #22): a session that announced is alive while it talks.
         if announced && let Some(mb) = mailbox {
-            mb.presence().touch(ctx.id, now_ms());
+            let now = now_ms();
+            mb.presence().touch(ctx.id, now);
+            // "Last seen" (nokor #155): written at most once a minute per mailbox.
+            for m in own_dev.keys() {
+                mb.lock().note_online(m, now);
+            }
         }
         let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
             Ok(Frame::Hello { v: asked }) => {
@@ -1148,6 +1445,7 @@ async fn serve_session(
                         visitor,
                         pq_key,
                         pq_sig,
+                        visibility,
                     } => match mb.register(
                         &cert,
                         &sig,
@@ -1160,6 +1458,12 @@ async fn serve_session(
                         Ok(r) => {
                             if let MailboxFrame::Registered { mailbox, root, .. } = &r {
                                 own.insert(mailbox.clone());
+                                if !visibility.trim().is_empty() {
+                                    mb.lock().set_visibility(
+                                        mailbox,
+                                        veasna_mailbox::status::Visibility::parse(&visibility),
+                                    );
+                                }
                                 if let Some(c) = mhex::decode(&cert)
                                     .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
                                 {
@@ -1289,6 +1593,16 @@ async fn serve_session(
                             }
                             local
                         }
+                    }
+                    MailboxFrame::Beat { beat } => mb.take_beats(&[beat], "", &sender, ctx.client_ip),
+                    MailboxFrame::Beats { items } => {
+                        // A forwarder passing several devices' beats on: they are recorded as
+                        // reachable through it, not through this relay.
+                        let via = sender.clone();
+                        mb.take_beats(&items, &via, &sender, ctx.client_ip)
+                    }
+                    MailboxFrame::Status { items, hops } => {
+                        mb.status(items, hops, &own, &sender, ctx.client_ip).await
                     }
                     MailboxFrame::Stamps { ids } => {
                         let stamps = mb.lock().stamps(&ids);

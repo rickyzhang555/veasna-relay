@@ -153,6 +153,21 @@ pub struct Mailbox {
     /// registration that carried one ([`crate::pq`]).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pq_keys: HashMap<String, String>,
+    /// Online status (`presence_beat`, nokor #155): devices that registered here (signing key
+    /// hex -> last registration ms). Only they may beat, and only for
+    /// [`crate::status::STATUS_KEEP_MS`] after their last registration.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub devices: HashMap<String, i64>,
+    /// Who may see this person's status (`public`, `contacts`, `none`).
+    #[serde(default)]
+    pub visibility: crate::status::Visibility,
+    /// When this person was last online here (beat or session), for "last seen".
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_online_ms: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 /// One envelope held.
@@ -296,6 +311,34 @@ impl Mailboxes {
         self.total_bytes
     }
 
+    /// Whether `device` (signing key hex) registered `tag` within the last 14 days.
+    pub fn may_beat(&self, tag: &str, device: &str, now: i64) -> bool {
+        self.boxes
+            .get(&tag.trim().to_lowercase())
+            .and_then(|b| b.devices.get(&device.trim().to_lowercase()))
+            .is_some_and(|t| now - *t <= crate::status::STATUS_KEEP_MS)
+    }
+
+    /// Sets who may see a person's status.
+    pub fn set_visibility(&mut self, tag: &str, v: crate::status::Visibility) {
+        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase())
+            && b.visibility != v
+        {
+            b.visibility = v;
+            self.dirty = true;
+        }
+    }
+
+    /// Notes that a person was online now (written at most once a minute).
+    pub fn note_online(&mut self, tag: &str, now: i64) {
+        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase())
+            && now - b.last_online_ms >= 60_000
+        {
+            b.last_online_ms = now;
+            self.dirty = true;
+        }
+    }
+
     pub fn mailbox(&self, tag_hex: &str) -> Option<&Mailbox> {
         self.boxes.get(&tag_hex.trim().to_lowercase())
     }
@@ -367,6 +410,20 @@ impl Mailboxes {
         }
         for (k, seq) in expired {
             self.remove_mail(&k, seq, now);
+        }
+        // Status data (nokor #155): devices that haven't registered for 14 days lose the right
+        // to beat, and a mailbox unused that long forgets its "last seen".
+        let keep = crate::status::STATUS_KEEP_MS;
+        for b in self.boxes.values_mut() {
+            let before = b.devices.len();
+            b.devices.retain(|_, t| now - *t <= keep);
+            if now - b.last_seen_ms > keep && b.last_online_ms != 0 {
+                b.last_online_ms = 0;
+                self.dirty = true;
+            }
+            if b.devices.len() != before {
+                self.dirty = true;
+            }
         }
         self.counters.retain(|_, c| now - c.start_ms < 2 * DAY);
         for t in self.tickets.values_mut() {
@@ -440,8 +497,14 @@ impl Mailboxes {
             passes: HashSet::new(),
             visitor,
             pq_keys: HashMap::new(),
+            devices: HashMap::new(),
+            visibility: Default::default(),
+            last_online_ms: 0,
         });
         b.last_seen_ms = now;
+        if b.devices.len() < 64 || b.devices.contains_key(&dev) {
+            b.devices.insert(dev.clone(), now);
+        }
         if let Some(k) = pq_key
             && b.pq_keys.len() < 64
         {
