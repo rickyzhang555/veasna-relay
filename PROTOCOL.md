@@ -461,7 +461,11 @@ Every redeem and action is appended to the relay's audit log, which admins read 
 `admin_audit`. Entries name the admin, the action and its target, never mail content.
 
 **Limits:** 5 redeem attempts per endpoint and per IP, and 30 in all, per 10 minutes. Each admin
-may send 50 admin frames per 10 seconds. None of this changes the relay's other limits.
+may send 50 admin frames per 10 seconds. The `invite` action is limited further: each admin
+may hold 3 unused, unexpired invites at a time (32 for the whole relay) and make 6 per hour; more
+get `rate_limited`, and a refused invite is not written to the audit log. Invites the host makes
+with the CLI are not limited. Clients that invite their own other devices back off on their own
+and treat `rate_limited` as "try later". None of this changes the relay's other limits.
 
 ## Coming next
 

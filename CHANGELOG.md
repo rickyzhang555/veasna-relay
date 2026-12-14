@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- Admin `invite` action is limited: 3 unused invites per admin at a time (32 per relay) and 6 per
+  hour; more get `rate_limited` and are not audited. Stops apps that invite their own devices
+  from filling the audit log with "invite" lines.
+
 - Flood protection: a device that keeps reconnecting past the per-endpoint connection limit gets its refusal later each time: at once for the first 3 in a row, then held 2, 5, 10, 20 and at most 30 s, forgotten after 5 quiet minutes. iroh clients wait for the answer before trying again, so an old app looping on one key slows to about one try per endpoint every 30 s, on its own, with nothing to update on the device. At most 256 refusals are held at once; past that they go at once. Admitted connections are never delayed.
 
 - Connection-limit refusals name the endpoint once a minute at info level (`endpoint keeps hitting the connection limit`, with live, total and refused counts).

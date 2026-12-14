@@ -40,6 +40,12 @@ const REDEEMS_PER_CLIENT: u32 = 5;
 const REDEEMS_ALL: u32 = 30;
 /// Requests per admin, per 10 seconds.
 const REQUESTS_PER_ADMIN: u32 = 50;
+/// Invites one admin may make per hour (the `invite` action; the host's CLI is not limited).
+const INVITES_PER_ADMIN_HOUR: u32 = 6;
+/// Unused, unexpired invites one admin may hold at a time.
+const LIVE_INVITES_PER_ADMIN: usize = 3;
+/// Unused, unexpired invites the relay holds at a time, whoever made them.
+const LIVE_INVITES_ALL: usize = 32;
 /// `last_used_ms` is written to an admin's file at most this often.
 const TOUCH_EVERY_MS: i64 = 60 * MINUTE;
 /// The audit log is rotated (to `audit.log.1`) past this size.
@@ -69,6 +75,9 @@ fn clean_label(s: &str) -> String {
 struct InviteFile {
     #[serde(default)]
     label: String,
+    /// The admin (endpoint id hex) that made it; empty for the host's CLI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    by: String,
     created_ms: i64,
     expires_ms: i64,
 }
@@ -163,17 +172,42 @@ impl AdminStore {
 
     /// Makes a one-time invite: (code hex, expires_ms). Only a hash of the code is stored.
     pub fn create_invite(&self, label: &str) -> Result<(String, i64)> {
+        self.create_invite_by(label, "")
+    }
+
+    /// [`create_invite`](Self::create_invite), noting the admin that asked (empty: the CLI).
+    pub fn create_invite_by(&self, label: &str, by: &str) -> Result<(String, i64)> {
         self.ensure()?;
         self.prune_invites();
         let code: [u8; 32] = iroh::SecretKey::generate().to_bytes();
         let now = now_ms();
         let f = InviteFile {
             label: clean_label(label),
+            by: by.to_string(),
             created_ms: now,
             expires_ms: now + self.invite_ttl_ms,
         };
         self.write_new(&self.invite_path(&code), &serde_json::to_vec(&f)?)?;
         Ok((hex(&code), f.expires_ms))
+    }
+
+    /// Unused, unexpired invites: (all, made by `by`). Expired ones are removed first.
+    pub fn live_invites(&self, by: &str) -> (usize, usize) {
+        self.prune_invites();
+        let Ok(rd) = std::fs::read_dir(self.dir.join("invites")) else {
+            return (0, 0);
+        };
+        let (mut all, mut mine) = (0, 0);
+        for e in rd.flatten() {
+            if let Some(f) = std::fs::read(e.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<InviteFile>(&b).ok())
+            {
+                all += 1;
+                mine += (!by.is_empty() && f.by == by) as usize;
+            }
+        }
+        (all, mine)
     }
 
     /// Removes expired invites.
@@ -698,9 +732,23 @@ impl AdminService {
                 detail = format!("{boxes} registrations, {mail} envelopes");
             }
             AdminAction::Invite => {
+                // A client that keeps asking (say, for own devices that never redeem) gets a few
+                // invites, then `rate_limited`; nothing is written or audited for a refusal.
+                let (all, mine) = self.store.live_invites(sender);
+                if mine >= LIVE_INVITES_PER_ADMIN || all >= LIVE_INVITES_ALL {
+                    tracing::debug!(admin = %sender, mine, all, "admin invite refused: too many unused invites");
+                    return Err((
+                        "rate_limited",
+                        "too many unused invites; wait until they are used or expire".into(),
+                    ));
+                }
+                if !self.allow(&format!("invite:{sender}"), 60 * MINUTE, INVITES_PER_ADMIN_HOUR) {
+                    tracing::debug!(admin = %sender, "admin invite refused: hourly limit");
+                    return Err(("rate_limited", "too many invites this hour".into()));
+                }
                 let (code, _) = self
                     .store
-                    .create_invite(label)
+                    .create_invite_by(label, sender)
                     .map_err(|e| ("failed", format!("{e:#}")))?;
                 invite = invite_link(&self.public_url, &self.endpoint_id, &code);
                 detail = clean_label(label);
@@ -780,6 +828,20 @@ mod tests {
             ["n4", "n3", "n2"]
         );
         assert_eq!(s.audit_tail(100, Some(0)).len(), 0);
+    }
+
+    #[test]
+    fn live_invites_count_per_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = AdminStore::new(dir.path(), 15);
+        let a = "ab".repeat(32);
+        s.create_invite("").unwrap();
+        s.create_invite_by("", &a).unwrap();
+        let (code, _) = s.create_invite_by("", &a).unwrap();
+        assert_eq!(s.live_invites(&a), (3, 2));
+        assert_eq!(s.live_invites(""), (3, 0), "CLI invites belong to nobody");
+        s.redeem(&code, &"cd".repeat(32), "x").unwrap();
+        assert_eq!(s.live_invites(&a), (2, 1), "a redeemed invite no longer counts");
     }
 
     #[test]
