@@ -239,10 +239,25 @@ async fn admin_link_stats_usage_actions_revoke() {
         (relay_url.as_str(), id),
         ("https://relay.test/relay", hex::encode(&relay_id))
     );
+    // An admin holds at most 3 unused invites; more are refused and not audited (anti-flood).
+    for _ in 0..2 {
+        let more = ask(&mut admin, json!({"t":"admin_action","action":"invite"})).await;
+        assert_eq!(more["t"], "admin_action_ok");
+    }
+    let refused = ask(&mut admin, json!({"t":"admin_action","action":"invite"})).await;
+    assert_eq!(refused["code"], "rate_limited");
     assert_eq!(
         ask(&mut admin, act("clear_mailbox", "zz")).await["code"],
         "invalid"
     );
+    let audit = ask(&mut admin, json!({"t":"admin_audit","limit":50})).await;
+    let invites = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "invite")
+        .count();
+    assert_eq!(invites, 3, "refused invites are not in the audit log");
 
     // Every action is in the audit log, newest first.
     let audit = ask(&mut admin, json!({"t":"admin_audit","limit":50})).await;
