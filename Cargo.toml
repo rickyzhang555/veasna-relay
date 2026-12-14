@@ -20,11 +20,11 @@ path = "src/main.rs"
 
 [dependencies]
 veasna-mailbox = { version = "0.1.0", path = "crates/veasna-mailbox" }
-# Keep the iroh-relay major/minor in step with the Veasna agents and apps that use this relay.
-iroh-relay = { version = "1.5", default-features = false, features = ["server", "metrics", "tls-ring"] }
-iroh-base = { version = "1.5", default-features = false, features = ["key"] }
+# Keep the iroh-relay major/minor at or above the Veasna and Nokor apps that use this relay (1.7 serves 1.5+ clients).
+iroh-relay = { version = "1.7", default-features = false, features = ["server", "metrics", "tls-ring"] }
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 # The relay's own endpoint (`[endpoint]`, ImCloud relay protocol).
-iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "3", default-features = false }
@@ -48,7 +48,7 @@ x509-parser = "0.18"
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
-iroh-dns = "1.5"
+iroh-dns = "1.7"
 rcgen = "0.14"
 tempfile = "3"
 
