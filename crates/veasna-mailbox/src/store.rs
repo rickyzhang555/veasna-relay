@@ -186,6 +186,12 @@ pub struct Mail {
     pub envelope: serde_json::Value,
     #[serde(default)]
     pub stamps: Vec<TransitStamp>,
+    /// Slot key `pass_pub_hex:slot_hex` when left under a slotted contact pass (nokor #242).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slot_key: String,
+    /// Envelope's `hlc_ms` (0 when absent); used for latest-wins slot replacement.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub hlc_ms: i64,
 }
 
 /// What became of one envelope of a put.
@@ -772,15 +778,46 @@ impl Mailboxes {
             .and_then(|p| p.valid_for(&id))
             .map(|pk| hex::encode(&pk))
             .filter(|pk| b.passes.contains(pk));
+        let hlc_ms = envelope.get("hlc_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        // Slotted contact-pass mail (nokor #242 Part B): keyed by `(mailbox, pass_pub, slot)`.
+        // Only a valid listed contact pass may name a slot, so strangers cannot spoof or overwrite
+        // another sender's slot. When a newer (or equal-HLC) envelope arrives for the same slot,
+        // it replaces the held one; a stale older one is refused as `Duplicate`.
+        let slot_key = match (&listed, pass.and_then(|p| p.valid_slot())) {
+            (Some(pk), Some(slot)) => format!("{pk}:{slot}"),
+            _ => String::new(),
+        };
+        let replace = if !slot_key.is_empty() {
+            self.mail.get(&tag).and_then(|m| {
+                m.values()
+                    .find(|x| !x.slot_key.is_empty() && x.slot_key == slot_key)
+                    .map(|x| (x.seq, x.hlc_ms, x.size))
+            })
+        } else {
+            None
+        };
+        if let Some((_, existing_hlc, _)) = replace
+            && hlc_ms < existing_hlc
+        {
+            return PutOutcome::Refused(Refusal::Duplicate);
+        }
         let held = self
             .mail
             .get(&tag)
             .map(|m| (m.len(), m.values().map(|x| x.size).sum::<usize>()))
             .unwrap_or((0, 0));
         let (max_mail, max_bytes) = self.quota_of(&tag);
-        if held.0 >= max_mail
-            || held.1 + size > max_bytes
-            || self.total_bytes + size > self.limits.max_total_bytes
+        let (next_count, next_box_bytes, next_total_bytes) = match replace {
+            Some((_, _, old_size)) => (
+                held.0,
+                held.1.saturating_sub(old_size) + size,
+                self.total_bytes.saturating_sub(old_size) + size,
+            ),
+            None => (held.0 + 1, held.1 + size, self.total_bytes + size),
+        };
+        if next_count > max_mail
+            || next_box_bytes > max_bytes
+            || next_total_bytes > self.limits.max_total_bytes
         {
             return PutOutcome::Refused(Refusal::Full);
         }
@@ -847,6 +884,9 @@ impl Mailboxes {
             self.intros_waiting.insert(k, (h.clone(), until));
             self.used_tickets.insert(h, until);
         }
+        if let Some((old_seq, _, _)) = replace {
+            self.remove_mail(&tag, old_seq, now);
+        }
         let stamp = signer.and_then(|sg| TransitStamp::sign(sg, &id, StampEvent::Held, now));
         let seq = self.next_seq.max(1);
         self.next_seq = seq + 1;
@@ -863,6 +903,8 @@ impl Mailboxes {
                 size,
                 envelope,
                 stamps: stamp.iter().cloned().collect(),
+                slot_key,
+                hlc_ms,
             },
         );
         self.dirty = true;
@@ -1813,5 +1855,98 @@ mod tests {
             m.issue_ticket(&atag, &hex::encode(&[99; 32]), &relay, 1000),
             Err(Refusal::IntroLimit)
         );
+    }
+
+    #[test]
+    fn slotted_mail_replaces_latest_and_cleans_spool() {
+        let dir = spool_dir("slot");
+        let mut m = Mailboxes::new(Limits {
+            max_mail_per_mailbox: 2,
+            ..Default::default()
+        });
+        m.with_spool(&dir).unwrap();
+
+        let bob_root = [10u8; 32];
+        let (bob, tag) = person(10);
+        let alice_pass = crate::pass::derive_pass_seed(&bob_root, &crate::ed::public(&[20u8; 32]));
+        let carol_pass = crate::pass::derive_pass_seed(&bob_root, &crate::ed::public(&[21u8; 32]));
+        let passes = vec![
+            hex::encode(&crate::pass::pass_public(&alice_pass)),
+            hex::encode(&crate::pass::pass_public(&carol_pass)),
+        ];
+        m.register(&bob, Some(&passes), false, 0).unwrap();
+
+        let make_env = |id_byte: u8, hlc_ms: i64| {
+            serde_json::json!({
+                "v": 1,
+                "id": hex::encode(&[id_byte; 32]),
+                "mailbox_tag": &tag,
+                "hlc_ms": hlc_ms,
+                "body": format!("rev-{id_byte}"),
+            })
+        };
+        let profile_slot = crate::pass::derive_slot(&alice_pass, "p2p_profile");
+        let hint_slot = crate::pass::derive_slot(&alice_pass, "mailbox_helper");
+
+        // 1. First put in Alice's profile slot (hlc=100).
+        let id1 = hex::encode(&[1u8; 32]);
+        let p1 = MailPass::new_with_slot(&alice_pass, &id1, profile_slot.clone()).unwrap();
+        assert!(matches!(
+            m.put_from(make_env(1, 100), Some(&p1), None, "a", None, None, 1000),
+            PutOutcome::Accepted { .. }
+        ));
+        // Second slot (hint_slot) fills the 2-item mailbox quota.
+        let id2 = hex::encode(&[2u8; 32]);
+        let p2 = MailPass::new_with_slot(&alice_pass, &id2, hint_slot.clone()).unwrap();
+        assert!(matches!(
+            m.put_from(make_env(2, 100), Some(&p2), None, "a", None, None, 1001),
+            PutOutcome::Accepted { .. }
+        ));
+        assert_eq!(m.totals().mail, 2);
+
+        // 2. Stale put (hlc=99 < 100) for profile_slot is refused as Duplicate; id1 stays.
+        let id_stale = hex::encode(&[3u8; 32]);
+        let p_stale = MailPass::new_with_slot(&alice_pass, &id_stale, profile_slot.clone()).unwrap();
+        assert_eq!(
+            m.put_from(make_env(3, 99), Some(&p_stale), None, "a", None, None, 1002),
+            PutOutcome::Refused(Refusal::Duplicate)
+        );
+        assert!(dir.join("01").join(format!("{id1}.json")).exists());
+
+        // 3. Newer put (hlc=200 >= 100) replaces id1 EVEN THOUGH mailbox is at max_mail=2.
+        let id_new = hex::encode(&[4u8; 32]);
+        let p_new = MailPass::new_with_slot(&alice_pass, &id_new, profile_slot.clone()).unwrap();
+        assert!(matches!(
+            m.put_from(make_env(4, 200), Some(&p_new), None, "a", None, None, 1003),
+            PutOutcome::Accepted { .. }
+        ));
+        assert_eq!(m.totals().mail, 2);
+        // Old spool file is deleted; new spool file exists.
+        assert!(!dir.join("01").join(format!("{id1}.json")).exists());
+        assert!(dir.join("04").join(format!("{id_new}.json")).exists());
+
+        // 4. Equal HLC (hlc=200 >= 200) also replaces per spec (`new.hlc_ms >= old.hlc_ms`).
+        let id_eq = hex::encode(&[5u8; 32]);
+        let p_eq = MailPass::new_with_slot(&alice_pass, &id_eq, profile_slot.clone()).unwrap();
+        assert!(matches!(
+            m.put_from(make_env(5, 200), Some(&p_eq), None, "a", None, None, 1004),
+            PutOutcome::Accepted { .. }
+        ));
+        assert!(!dir.join("04").join(format!("{id_new}.json")).exists());
+        assert!(dir.join("05").join(format!("{id_eq}.json")).exists());
+
+        // 5. Carol using the EXACT SAME slot hex cannot overwrite Alice's slot (keyed by pass_pub);
+        //    since mailbox is at max_mail=2, Carol's put is refused as Full.
+        let id_carol = hex::encode(&[6u8; 32]);
+        let p_carol = MailPass::new_with_slot(&carol_pass, &id_carol, profile_slot.clone()).unwrap();
+        assert_eq!(
+            m.put_from(make_env(6, 999), Some(&p_carol), None, "c", None, None, 1005),
+            PutOutcome::Refused(Refusal::Full)
+        );
+
+        // 6. Fetch returns only the latest profile (id_eq) and hint (id2).
+        let (items, _) = m.fetch(&tag, 0, 10, &[], None, 1010).unwrap();
+        let ids: Vec<&str> = items.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, vec![id2.as_str(), id_eq.as_str()]);
     }
 }
