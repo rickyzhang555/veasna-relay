@@ -499,9 +499,18 @@ pub struct MailboxSection {
     /// Most registered mailboxes.
     #[serde(default = "default_max_mailboxes")]
     pub max_mailboxes: usize,
-    /// All mail held, in MiB.
+    /// All mail held, in MiB (on disk: envelopes live in `mail_dir`, only their index in memory).
     #[serde(default = "default_mailbox_total_mib")]
     pub max_total_mib: usize,
+    /// Where envelopes are kept, one file each (default: `mail` next to `state_file`).
+    #[serde(default)]
+    pub mail_dir: Option<PathBuf>,
+    /// One mailbox holds up to this much mail, in MiB, and this many envelopes (badge holders:
+    /// `badge_max_mib` / `badge_max_mail`). Defaults 32 MiB and 2000.
+    #[serde(default = "default_box_mib")]
+    pub max_mib_per_mailbox: usize,
+    #[serde(default = "default_box_mail")]
+    pub max_mail_per_mailbox: usize,
     /// Longest time mail is kept, in days.
     #[serde(default = "default_mail_days")]
     pub mail_ttl_days: u32,
@@ -526,6 +535,9 @@ impl Default for MailboxSection {
             assist: false,
             max_mailboxes: default_max_mailboxes(),
             max_total_mib: default_mailbox_total_mib(),
+            mail_dir: None,
+            max_mib_per_mailbox: default_box_mib(),
+            max_mail_per_mailbox: default_box_mail(),
             mail_ttl_days: default_mail_days(),
             intro_issuers: Vec::new(),
             badge_max_mib: default_badge_mib(),
@@ -543,9 +555,34 @@ impl MailboxSection {
             mail_ttl_ms: i64::from(self.mail_ttl_days.clamp(1, 30)) * 86_400_000,
             badge_max_bytes_per_mailbox: self.badge_max_mib.clamp(32, 1024).saturating_mul(1024 * 1024),
             badge_max_mail_per_mailbox: self.badge_max_mail.clamp(2_000, 200_000),
+            max_bytes_per_mailbox: self
+                .max_mib_per_mailbox
+                .clamp(1, 1024)
+                .saturating_mul(1024 * 1024),
+            max_mail_per_mailbox: self.max_mail_per_mailbox.clamp(100, 200_000),
             ..Default::default()
         }
     }
+}
+
+impl MailboxSection {
+    /// Where envelope files go.
+    pub fn mail_dir(&self) -> PathBuf {
+        self.mail_dir.clone().unwrap_or_else(|| {
+            self.state_file
+                .parent()
+                .map(|p| p.join("mail"))
+                .unwrap_or_else(|| PathBuf::from("mail"))
+        })
+    }
+}
+
+fn default_box_mib() -> usize {
+    32
+}
+
+fn default_box_mail() -> usize {
+    2_000
 }
 
 fn default_mailbox_state() -> PathBuf {

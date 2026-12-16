@@ -180,7 +180,9 @@ pub struct Mail {
     pub expires_ms: i64,
     pub size: usize,
     /// The envelope as the sender gave it (opaque to the holder apart from `id`, `mailbox_tag`
-    /// and `expires_at_ms`).
+    /// and `expires_at_ms`). With a [`Spool`] it lives on disk and is `null` here, except in what
+    /// [`Mailboxes::fetch`] returns.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub envelope: serde_json::Value,
     #[serde(default)]
     pub stamps: Vec<TransitStamp>,
@@ -269,6 +271,66 @@ pub struct Mailboxes {
     total_bytes: usize,
     #[serde(skip)]
     dirty: bool,
+    /// Where envelopes are kept when they are not in memory (see [`Mailboxes::with_spool`]).
+    #[serde(skip)]
+    spool: Option<Spool>,
+}
+
+/// Envelopes on disk, one file each (`<dir>/<first 2 hex of id>/<id>.json`), so the store keeps
+/// only their index in memory and its snapshot stays small (nokor-im/nokor#236:
+/// a relay holding every envelope in memory ran a 1 GB host out of memory).
+#[derive(Debug, Clone)]
+pub struct Spool {
+    dir: std::path::PathBuf,
+}
+
+impl Spool {
+    fn path(&self, id: &str) -> std::path::PathBuf {
+        let shard = id.get(..2).unwrap_or("00");
+        self.dir.join(shard).join(format!("{id}.json"))
+    }
+
+    fn write(&self, id: &str, envelope: &serde_json::Value) -> std::io::Result<()> {
+        let path = self.path(id);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(envelope).unwrap_or_default())?;
+        std::fs::rename(&tmp, &path)
+    }
+
+    fn read(&self, id: &str) -> Option<serde_json::Value> {
+        std::fs::read(self.path(id))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    fn remove(&self, id: &str) {
+        let _ = std::fs::remove_file(self.path(id));
+    }
+
+    /// Ids of every envelope file (for clearing out files the index no longer knows).
+    fn ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(shards) = std::fs::read_dir(&self.dir) else {
+            return out;
+        };
+        for shard in shards.flatten() {
+            let Ok(files) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if let Some(id) = name.strip_suffix(".json") {
+                    out.push(id.to_string());
+                } else if name.ends_with(".json.tmp") {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Mailboxes {
@@ -287,6 +349,47 @@ impl Mailboxes {
         m.next_seq = m.next_seq.max(1);
         m.total_bytes = m.mail.values().flat_map(|b| b.values()).map(|x| x.size).sum();
         Some(m)
+    }
+
+    /// Keeps envelopes on disk in `dir` from now on: envelopes held in memory (a snapshot from
+    /// before the spool) move there, and files the index doesn't know are deleted. An envelope
+    /// whose file is missing is dropped from the index. Returns how many envelopes moved.
+    pub fn with_spool(&mut self, dir: impl Into<std::path::PathBuf>) -> std::io::Result<usize> {
+        let spool = Spool { dir: dir.into() };
+        std::fs::create_dir_all(&spool.dir)?;
+        let mut moved = 0;
+        for box_mail in self.mail.values_mut() {
+            for m in box_mail.values_mut() {
+                if !m.envelope.is_null() {
+                    spool.write(&m.id, &m.envelope)?;
+                    m.envelope = serde_json::Value::Null;
+                    moved += 1;
+                }
+            }
+        }
+        let on_disk: HashSet<String> = spool.ids().into_iter().collect();
+        for id in &on_disk {
+            if !self.ids.contains_key(id) {
+                spool.remove(id);
+            }
+        }
+        let missing: Vec<(String, u64)> = self
+            .mail
+            .iter()
+            .flat_map(|(k, b)| {
+                b.values()
+                    .filter(|m| !on_disk.contains(&m.id) && m.envelope.is_null())
+                    .map(move |m| (k.clone(), m.seq))
+            })
+            .collect();
+        self.spool = Some(spool);
+        for (k, seq) in missing {
+            self.remove_mail(&k, seq, 0);
+        }
+        if moved > 0 {
+            self.dirty = true;
+        }
+        Ok(moved)
     }
 
     pub fn snapshot(&mut self) -> Vec<u8> {
@@ -396,6 +499,9 @@ impl Mailboxes {
                 for m in mail.into_values() {
                     self.ids.remove(&m.id);
                     self.total_bytes -= m.size;
+                    if let Some(sp) = &self.spool {
+                        sp.remove(&m.id);
+                    }
                 }
             }
             self.dirty = true;
@@ -439,6 +545,9 @@ impl Mailboxes {
         if let Some(m) = self.mail.get_mut(mailbox).and_then(|b| b.remove(&seq)) {
             self.ids.remove(&m.id);
             self.total_bytes -= m.size;
+            if let Some(sp) = &self.spool {
+                sp.remove(&m.id);
+            }
             if !m.stamps.is_empty() {
                 self.old_stamps
                     .insert(m.id.clone(), (now + STAMP_KEEP_MS, m.stamps));
@@ -723,6 +832,16 @@ impl Mailboxes {
             Some(e) if e > now => e.min(ttl_end),
             _ => ttl_end,
         };
+        // On disk first: a mail that can't be written is refused before anything changes.
+        let envelope = match &self.spool {
+            Some(sp) => {
+                if sp.write(&id, &envelope).is_err() {
+                    return PutOutcome::Refused(Refusal::Full);
+                }
+                serde_json::Value::Null
+            }
+            None => envelope,
+        };
         if let Some((k, h, until)) = intro_key {
             let until = until.min(now + self.limits.intro_ttl_ms);
             self.intros_waiting.insert(k, (h.clone(), until));
@@ -788,6 +907,7 @@ impl Mailboxes {
         // holds, the session failed, and the owner fetched the same first batch for ever.
         let budget = self.limits.max_fetch_bytes.max(1);
         let mut bytes = 0usize;
+        let mut lost = Vec::new();
         if let Some(box_mail) = self.mail.get_mut(&tag) {
             for m in box_mail
                 .range_mut(since_seq + 1..)
@@ -808,8 +928,22 @@ impl Mailboxes {
                     m.stamps.push(st);
                 }
                 next = next.max(m.seq);
-                out.push(m.clone());
+                let mut item = m.clone();
+                if item.envelope.is_null() {
+                    match self.spool.as_ref().and_then(|sp| sp.read(&item.id)) {
+                        Some(e) => item.envelope = e,
+                        None => {
+                            lost.push(item.seq);
+                            continue;
+                        }
+                    }
+                }
+                out.push(item);
             }
+        }
+        // A file gone from disk: drop its entry rather than hand out an empty envelope.
+        for seq in lost {
+            self.remove_mail(&tag, seq, now);
         }
         Ok((out, next))
     }
@@ -1001,6 +1135,9 @@ impl Mailboxes {
         for m in mail.into_values() {
             self.ids.remove(&m.id);
             self.total_bytes -= m.size;
+            if let Some(sp) = &self.spool {
+                sp.remove(&m.id);
+            }
             n += 1;
             bytes += m.size;
         }
@@ -1070,6 +1207,120 @@ mod tests {
         let mut k = [0u8; 32];
         k[..2].copy_from_slice(&id.to_be_bytes());
         serde_json::json!({ "v": 1, "id": hex::encode(&k), "mailbox_tag": tag, "ciphertext": "0".repeat(bytes) })
+    }
+
+    fn spool_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("veasna-spool-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn files(dir: &std::path::Path) -> usize {
+        Spool {
+            dir: dir.to_path_buf(),
+        }
+        .ids()
+        .len()
+    }
+
+    /// nokor-im/nokor#236: envelopes live on disk, the index and snapshot stay small, and every
+    /// way mail leaves (ack, expiry, clear, idle mailbox) deletes its file.
+    #[test]
+    fn envelopes_live_on_disk_not_in_memory() {
+        let dir = spool_dir("disk");
+        let mut m = Mailboxes::new(Limits::default());
+        m.with_spool(&dir).unwrap();
+        let (alice, alice_tag) = person(90);
+        m.register(&alice, None, false, 0).unwrap();
+        for i in 0..20u16 {
+            assert!(matches!(
+                m.put(big_env(i, &alice_tag, 20_000), None, "s", None, 1_000),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        assert_eq!(files(&dir), 20);
+        assert!(
+            m.mail
+                .values()
+                .flat_map(|b| b.values())
+                .all(|x| x.envelope.is_null()),
+            "nothing in memory"
+        );
+        let snap = m.snapshot();
+        assert!(
+            snap.len() < 20_000,
+            "snapshot holds the index only ({} bytes)",
+            snap.len()
+        );
+        assert_eq!(
+            m.total_bytes(),
+            m.mail
+                .values()
+                .flat_map(|b| b.values())
+                .map(|x| x.size)
+                .sum::<usize>()
+        );
+
+        // Fetch hands out the envelopes from disk.
+        let (got, next) = m.fetch(&alice_tag, 0, 5, &[], None, 2_000).unwrap();
+        assert_eq!(got.len(), 5);
+        assert!(got.iter().all(|g| g.envelope.get("ciphertext").is_some()));
+        // Ack deletes the files.
+        let acks: Vec<String> = got.iter().map(|g| g.id.clone()).collect();
+        m.fetch(&alice_tag, next, 5, &acks, None, 3_000).unwrap();
+        assert_eq!((files(&dir), m.mail_count()), (15, 15));
+
+        // A restart: the index comes back from the snapshot, the envelopes from disk.
+        let mut back = Mailboxes::restore(&m.snapshot(), m.limits.clone()).unwrap();
+        assert_eq!(back.with_spool(&dir).unwrap(), 0);
+        let (got, _) = back.fetch(&alice_tag, next, 100, &[], None, 4_000).unwrap();
+        assert_eq!(got.len(), 15);
+        assert!(got.iter().all(|g| !g.envelope.is_null()));
+
+        // A file lost from disk drops its entry instead of handing out an empty envelope.
+        let gone = got[0].id.clone();
+        std::fs::remove_file(Spool { dir: dir.clone() }.path(&gone)).unwrap();
+        let (got2, _) = back.fetch(&alice_tag, next, 100, &[], None, 5_000).unwrap();
+        assert_eq!(got2.len(), 14);
+        assert_eq!(back.mail_count(), 14);
+
+        // Expiry and clearing delete files too.
+        back.prune(i64::MAX / 2);
+        assert_eq!((files(&dir), back.mail_count(), back.total_bytes()), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A snapshot from before the spool (envelopes inline) moves to disk on start; files the
+    /// index doesn't know (a crash after a put, before the snapshot) are deleted.
+    #[test]
+    fn an_old_snapshot_moves_its_envelopes_to_disk() {
+        let mut old = Mailboxes::new(Limits::default());
+        let (bob, bob_tag) = person(100);
+        old.register(&bob, None, false, 0).unwrap();
+        for i in 0..4u8 {
+            assert!(matches!(
+                old.put(env(i + 1, &bob_tag), None, "s", None, 1_000),
+                PutOutcome::Accepted { .. }
+            ));
+        }
+        let snap = old.snapshot();
+        assert!(String::from_utf8_lossy(&snap).contains("ciphertext"));
+        let dir = spool_dir("migrate");
+        let stray = Spool { dir: dir.clone() };
+        stray
+            .write(&hex::encode(&[0xee; 32]), &serde_json::json!({ "stray": true }))
+            .unwrap();
+
+        let mut m = Mailboxes::restore(&snap, Limits::default()).unwrap();
+        assert_eq!(m.with_spool(&dir).unwrap(), 4);
+        assert_eq!(files(&dir), 4, "the stray file is gone");
+        assert!(!String::from_utf8_lossy(&m.snapshot()).contains("ciphertext"));
+        let (got, _) = m.fetch(&bob_tag, 0, 10, &[], None, 2_000).unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0].envelope, env(1, &bob_tag));
+        assert_eq!(m.clear_mailbox(&bob_tag).0, 4);
+        assert_eq!(files(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

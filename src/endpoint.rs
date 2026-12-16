@@ -550,6 +550,17 @@ impl MailboxService {
             .and_then(|b| Mailboxes::restore(&b, limits.clone()))
             .unwrap_or_else(|| Mailboxes::new(limits));
         store.intro_issuers = cfg.intro_issuers.iter().filter_map(|k| mhex::key32(k)).collect();
+        // Envelopes on disk, only their index in memory (nokor-im/nokor#236).
+        match store.with_spool(cfg.mail_dir()) {
+            Ok(moved) if moved > 0 => {
+                tracing::info!(moved, dir = %cfg.mail_dir().display(), "mailbox envelopes moved to disk")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                "mailbox: cannot use {} ({e}); envelopes stay in memory",
+                cfg.mail_dir().display()
+            ),
+        }
         tracing::info!(
             mailboxes = store.mailbox_count(),
             mail = store.mail_count(),

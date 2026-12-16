@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Mailbox mail on disk** (ImCloud nokor #236): envelopes are kept one file each under `[endpoint.mailbox] mail_dir` (default `mail` next to `state_file`); memory and `mailbox.json` hold only the index (ids, sizes, expiry, stamps), so the relay's memory no longer grows with stored mail and the snapshot shrinks from the whole mail to its index. A snapshot from an older relay moves its envelopes to disk on start; files the index doesn't know are deleted, and an entry whose file is gone is dropped instead of being fetched empty. New `max_mib_per_mailbox` / `max_mail_per_mailbox` (defaults 32 MiB / 2000, as before). No wire change.
+
 - **Online status** (`presence_beat`, `presence_status`; issue #34, ImCloud nokor #155): devices (or a LAN agent passing several on) send signed `beat`s (active 6 min, away 32 min, offline at once) without holding a session; `status` answers online / away / offline / recently for up to 64 people, by the person's `visibility` (`public`, `contacts` with a contact pass, `none`), set with the new optional `register` field. Mesh relays ask peers one hop and keep answers 30 s. Only devices registered here in the last 14 days may beat; "last seen" of a mailbox unused 14 days is forgotten. Flood protection: per-device and per-endpoint budgets, strikes, escalating blocks (an hour, a day, a week). The crate gains `status`.
 
 - iroh, iroh-relay, iroh-base and iroh-dns 1.7. Wire compatible: the relay still accepts relay
