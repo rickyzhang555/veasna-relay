@@ -47,6 +47,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 x509-parser = "0.18"
 qrcode = { version = "0.15", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 iroh-dns = "1.7"
 rcgen = "0.14"
