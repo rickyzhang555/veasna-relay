@@ -80,6 +80,39 @@ fn main() -> ExitCode {
     }
 }
 
+/// Lifts the soft open-files limit to the hard limit. Containers often start with a soft limit
+/// of 1024, which a busy relay (one socket per client, plus state files) can reach; systemd
+/// units set `LimitNOFILE` instead.
+#[cfg(unix)]
+fn raise_open_files_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit/setrlimit only read and write the struct we pass.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return;
+    }
+    let before = lim.rlim_cur;
+    // macOS refuses values above OPEN_MAX (10240) even when the hard limit is unlimited.
+    #[cfg(target_os = "macos")]
+    let target = lim.rlim_max.min(10240);
+    #[cfg(not(target_os = "macos"))]
+    let target = lim.rlim_max;
+    if target <= before {
+        return;
+    }
+    lim.rlim_cur = target;
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
+        tracing::info!("open files limit raised from {before} to {target}");
+    } else {
+        tracing::warn!("cannot raise the open files limit from {before}");
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_files_limit() {}
+
 fn init_logging(json: bool) {
     let filter = EnvFilter::try_from_env("VEASNA_RELAY_LOG")
         .unwrap_or_else(|_| EnvFilter::new("info,iroh_relay=warn"));
@@ -142,6 +175,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Some(Command::Run) | None => {
             let cfg = load_config(&cli)?;
+            raise_open_files_limit();
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

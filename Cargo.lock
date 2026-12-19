@@ -3636,6 +3636,7 @@ dependencies = [
  "iroh-base",
  "iroh-dns",
  "iroh-relay",
+ "libc",
  "n0-future",
  "qrcode",
  "rcgen",

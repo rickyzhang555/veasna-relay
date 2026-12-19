@@ -21,7 +21,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh_relay::server::{DEFAULT_CERT_RELOAD_INTERVAL, reloading_resolver};
 use n0_future::StreamExt;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
@@ -41,6 +41,13 @@ type RespBody = BoxBody<Bytes, hyper::Error>;
 
 /// Largest pkarr request body passed on (a signed packet is at most 1104 bytes).
 pub const PKARR_MAX_BODY: u64 = 4096;
+
+/// How long a client may take to finish the TLS handshake on the HTTPS listener.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Once one side of an upgraded (`/relay`) tunnel has closed, how long the other side may keep
+/// sending before the tunnel is dropped.
+pub const TUNNEL_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 /// What the HTTPS (or plain-mode) listener routes requests to.
 #[derive(Clone)]
@@ -315,34 +322,50 @@ async fn run_tls_loop(listener: TcpListener, tls: FrontTls, routes: Routes) {
         let tls = tls.clone();
         let routes = routes.clone();
         tokio::spawn(async move {
-            let tls_stream = match &tls.acceptor {
-                FrontTlsAcceptor::Manual(a) => match a.accept(stream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!("front TLS accept: {e}");
-                        return;
-                    }
-                },
-                FrontTlsAcceptor::Acme(a) => match a.accept(stream).await {
-                    Ok(None) => {
-                        tracing::info!("front TLS[acme]: handled TLS-ALPN-01 validation");
-                        return;
-                    }
-                    Ok(Some(start)) => match start.into_stream(tls.server_config.clone()).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::debug!("front TLS[acme] handshake: {e}");
-                            return;
-                        }
-                    },
-                    Err(e) => {
-                        tracing::debug!("front TLS[acme] accept: {e}");
-                        return;
-                    }
-                },
+            // A client that connects and then says nothing (or stops mid-handshake) must not hold
+            // its socket for ever (veasna-relay#43): give up after TLS_HANDSHAKE_TIMEOUT.
+            let tls_stream = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls(&tls, stream)).await
+            {
+                Ok(Some(s)) => s,
+                Ok(None) => return,
+                Err(_) => {
+                    tracing::debug!("front TLS handshake timed out");
+                    return;
+                }
             };
             serve_io(tls_stream, routes, peer).await;
         });
+    }
+}
+
+/// Runs the TLS handshake (or answers an ACME TLS-ALPN-01 check); `None` when there is no
+/// stream to serve.
+async fn accept_tls(tls: &FrontTls, stream: TcpStream) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
+    match &tls.acceptor {
+        FrontTlsAcceptor::Manual(a) => match a.accept(stream).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::debug!("front TLS accept: {e}");
+                None
+            }
+        },
+        FrontTlsAcceptor::Acme(a) => match a.accept(stream).await {
+            Ok(None) => {
+                tracing::info!("front TLS[acme]: handled TLS-ALPN-01 validation");
+                None
+            }
+            Ok(Some(start)) => match start.into_stream(tls.server_config.clone()).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::debug!("front TLS[acme] handshake: {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::debug!("front TLS[acme] accept: {e}");
+                None
+            }
+        },
     }
 }
 
@@ -473,11 +496,12 @@ async fn proxy_request(upstream: SocketAddr, mut req: Request<Incoming>) -> Resp
         tokio::spawn(async move {
             match tokio::try_join!(client_upgrade, server_upgrade) {
                 Ok((client_upgraded, server_upgraded)) => {
-                    let mut client_io = TokioIo::new(client_upgraded);
-                    let mut server_io = TokioIo::new(server_upgraded);
-                    if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut server_io).await {
-                        tracing::debug!("front upgrade tunnel ended: {e}");
-                    }
+                    tunnel(
+                        TokioIo::new(client_upgraded),
+                        TokioIo::new(server_upgraded),
+                        TUNNEL_HALF_CLOSE_GRACE,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     tracing::debug!("front upgrade failed: {e}");
@@ -487,4 +511,98 @@ async fn proxy_request(upstream: SocketAddr, mut req: Request<Incoming>) -> Resp
     }
 
     upstream_resp.map(|body| body.boxed())
+}
+
+/// Copies both ways between the client and the inner relay. `copy_bidirectional` waits until
+/// *both* sides have closed, so a client that vanished without a FIN kept its tunnel (and its
+/// socket) for ever after the relay had already dropped the session (veasna-relay#43). Here,
+/// once one direction ends, the other gets `grace` to finish and is then dropped.
+pub async fn tunnel<A, B>(client: A, server: B, grace: Duration)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_r, mut client_w) = tokio::io::split(client);
+    let (mut server_r, mut server_w) = tokio::io::split(server);
+    let up = async {
+        let r = tokio::io::copy(&mut client_r, &mut server_w).await;
+        let _ = server_w.shutdown().await;
+        r
+    };
+    let down = async {
+        let r = tokio::io::copy(&mut server_r, &mut client_w).await;
+        let _ = client_w.shutdown().await;
+        r
+    };
+    tokio::pin!(up, down);
+    let rest = tokio::select! {
+        r = &mut up => {
+            if let Err(e) = r {
+                tracing::debug!("front tunnel client side ended: {e}");
+            }
+            tokio::time::timeout(grace, &mut down).await
+        }
+        r = &mut down => {
+            if let Err(e) = r {
+                tracing::debug!("front tunnel relay side ended: {e}");
+            }
+            tokio::time::timeout(grace, &mut up).await
+        }
+    };
+    if rest.is_err() {
+        tracing::debug!("front tunnel: other side still open {grace:?} after close, dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use super::tunnel;
+
+    /// Data flows both ways, and when both sides close the tunnel ends at once.
+    #[tokio::test]
+    async fn tunnel_copies_both_ways_and_ends_when_both_close() {
+        let (client, mut client_peer) = duplex(1024);
+        let (server, mut server_peer) = duplex(1024);
+        let t = tokio::spawn(tunnel(client, server, Duration::from_secs(30)));
+
+        client_peer.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server_peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server_peer.write_all(b"pong").await.unwrap();
+        client_peer.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        client_peer.shutdown().await.unwrap();
+        server_peer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), t)
+            .await
+            .expect("tunnel ended")
+            .unwrap();
+    }
+
+    /// veasna-relay#43: the relay closed the session but the client never closes its side
+    /// (gone without a FIN). The tunnel is dropped after the grace instead of living for ever.
+    #[tokio::test(start_paused = true)]
+    async fn tunnel_drops_a_client_that_never_closes_after_the_relay_did() {
+        let (client, mut client_peer) = duplex(1024);
+        let (server, server_peer) = duplex(1024);
+        let grace = Duration::from_secs(30);
+        let t = tokio::spawn(tunnel(client, server, grace));
+
+        drop(server_peer); // the inner relay ends the session
+        // The client sees end-of-stream at once...
+        let mut buf = [0u8; 1];
+        assert_eq!(client_peer.read(&mut buf).await.unwrap(), 0);
+        // ...and the tunnel gives up on the silent client after the grace.
+        tokio::time::timeout(grace + Duration::from_secs(1), t)
+            .await
+            .expect("tunnel dropped after the grace")
+            .unwrap();
+        drop(client_peer);
+    }
 }

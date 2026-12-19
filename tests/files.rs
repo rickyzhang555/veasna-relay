@@ -377,3 +377,58 @@ async fn pkarr_is_proxied_with_client_ip_cors_and_a_body_cap() {
 
     relay.shutdown().await;
 }
+
+/// veasna-relay#43: a client that opens a TCP connection to the HTTPS listener and never sends
+/// a ClientHello is disconnected after the handshake timeout instead of holding the socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn https_listener_drops_a_silent_client_after_the_handshake_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (cert_path, key_path, _) = write_test_cert(dir.path(), vec!["127.0.0.1".into()]);
+    let relays_path = dir.path().join("relays.json");
+    std::fs::write(&relays_path, r#"{"v":1,"relays":[]}"#).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.relay.http_bind = ([127, 0, 0, 1], 0).into();
+    cfg.status.enabled = false;
+    cfg.access.mode = AccessMode::Open;
+    cfg.tls = Some(TlsSection {
+        cert_mode: CertMode::Manual,
+        https_bind: Some(([127, 0, 0, 1], 0).into()),
+        hostnames: vec!["127.0.0.1".into()],
+        contact: None,
+        acme_production: false,
+        acme_directory: None,
+        cert_dir: dir.path().to_path_buf(),
+        cert_path: Some(cert_path),
+        key_path: Some(key_path),
+        quic_addr_discovery: false,
+        quic_bind: Some(([127, 0, 0, 1], 0).into()),
+    });
+    cfg.files = FilesSection {
+        enabled: true,
+        relays_json: Some(relays_path),
+        announcements_json: None,
+        caps_json: None,
+        pkarr_upstream: None,
+        reload_interval_secs: 0,
+        max_file_bytes: 262_144,
+    };
+
+    let relay = veasna_relay::start(&cfg).await.unwrap();
+    let https_addr = relay.https_addr().expect("HTTPS front router listening");
+
+    let mut silent = tokio::net::TcpStream::connect(https_addr).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(
+        veasna_relay::front::TLS_HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+        silent.read(&mut buf),
+    )
+    .await
+    .expect("the relay closed the silent connection")
+    .unwrap_or(0);
+    assert_eq!(n, 0, "nothing is sent to a client that never said hello");
+    assert!(started.elapsed() >= veasna_relay::front::TLS_HANDSHAKE_TIMEOUT - Duration::from_secs(1));
+}
