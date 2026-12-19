@@ -130,11 +130,12 @@ Nokor: `docs/SYNC-LOOPS.md` has the details and the past incidents.
 
 Formatting is the formatter's job. Run it on the files you change, and don't hand-format.
 
-- **Rust.** `cargo fmt` and `cargo clippy --all-targets -- -D warnings` where the repository is
-  clean (veasna-core, veasna-relay, veasna-desktop). nokor `core/` and the nokor desktop crate are
-  not formatted yet: **don't run `cargo fmt` on them** (it rewrites thousands of lines and breaks
-  every open branch). Keep new lines under 110 characters there, and add no new clippy warning.
-  Edition 2024 idioms (`let ... else`, `if let ... &&` chains) are welcome.
+- **Rust.** `cargo fmt` (each repository's `rustfmt.toml`: 110 columns) and
+  `cargo clippy --all-targets -- -D warnings`. CI checks the format in every Rust repository.
+  veasna-core, veasna-relay and veasna-desktop are clippy-clean; nokor `core/` still has old
+  clippy warnings, and its CI fails a pull request that adds one on a line it wrote
+  (`scripts/ci/clippy-new-warnings.py`). Edition 2024 idioms (`let ... else`, `if let ... &&`
+  chains) are welcome.
 - **Go** (nokor-server). `gofmt`, `go vet ./...`. Handle every `err`. One handler per message
   type: don't grow the big `handle` switch with inline logic, call a function.
 - **TypeScript and Solid** (nokor `packages/ui`, apps; veasna-desktop). `strict` stays on. No
