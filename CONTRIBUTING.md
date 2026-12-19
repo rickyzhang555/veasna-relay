@@ -20,3 +20,9 @@ Thanks for helping out!
 
 By contributing you agree that your contributions are dual licensed under MIT OR
 Apache-2.0, as described in the README.
+
+## Coding guidelines
+
+Read `CODING-GUIDELINES.md` before you write code. It holds the rules shared by every Nokor IM and
+Veasna Messenger repository: where code goes, errors, sync loops, compatibility, style by
+language and pull requests. Run its checklist before you open a pull request.
