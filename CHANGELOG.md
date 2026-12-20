@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- The mailbox index (`mailbox.json`, tens of MB on a busy relay) is now written to disk as it is made instead of being built whole in memory first every 30 s, which kept tens of MB of heap in use (issue #47). Same file, no config change.
+
 - Fix: relay memory grew about 75–90 MB a day while connections stayed flat (issue #47). The presence mesh and reputation sync each started their own client endpoint with the relay's key, so both connected to the peer relay under one endpoint id and kept knocking each other off it ("Another endpoint connected with the same endpoint id"). Packets sent toward the peer were then never freed, about 25,000 a day. Both now share one client endpoint. No config or wire change.
 
 - Fix: idle connections on the HTTPS listener were never closed (issue #43). A client that opened a connection and never finished the TLS handshake held its socket for ever, and an upgraded `/relay` tunnel stayed open after the relay had ended the session if the client never closed its side. One relay grew from about 90 to 260 open sockets a day toward the 1024 limit. The handshake now has 10 s, and once one side of a tunnel closes the other gets 30 s. The relay also lifts its soft open-files limit to the hard limit at start (containers often start at 1024; the systemd unit already sets `LimitNOFILE`). No config or wire change.

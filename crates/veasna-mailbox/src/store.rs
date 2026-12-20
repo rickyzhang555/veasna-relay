@@ -403,6 +403,14 @@ impl Mailboxes {
         serde_json::to_vec(self).unwrap_or_default()
     }
 
+    /// Writes the snapshot to `w` as it is made, without building it in memory first (a whole
+    /// snapshot every 30 s kept tens of MB of allocator heap in use, veasna-relay#47).
+    pub fn write_snapshot<W: std::io::Write>(&mut self, w: W) -> serde_json::Result<()> {
+        serde_json::to_writer(w, &*self)?;
+        self.dirty = false;
+        Ok(())
+    }
+
     /// Whether anything changed since the last snapshot.
     pub fn is_dirty(&self) -> bool {
         self.dirty
