@@ -110,6 +110,7 @@ async fn admin_link_stats_usage_actions_revoke() {
         pq_key: String::new(),
         pq_sig: String::new(),
         visibility: String::new(),
+        revoke_delegates: false,
     };
     let (_cb, mut bob) = session(&relay, &url, SecretKey::generate(), 2).await;
     let ch = bob.challenge().unwrap();

@@ -377,6 +377,45 @@ Rules (defaults):
 - Nothing here can loop: beats go one way (device or forwarder → relay) and are never passed on;
   a status question goes at most one hop between listed peers; an answer never causes a question.
 
+### Delegations (`delegate`)
+
+Offered with the mailbox (features include `"delegate"`; ImCloud nokor #353 follow-up "Relay
+Link"). A device that registered its mailbox here can let **one other endpoint** watch that mailbox
+for it, for example the LAN agent the person belongs to, so the person's other devices on that
+LAN get relay mail through the agent without each holding a session here. The relay keeps no
+table of delegations: the delegate shows a signed token in its own session.
+
+- **Delegation:** `{mailbox, device, delegate, issued_ms, expires_ms, sig}` (hex fields), with
+  `sig = Ed25519(device signing key, "veasna-relay-delegate-v1\0" ‖ relay endpoint id (32) ‖
+  mailbox tag (32) ‖ device (32) ‖ delegate endpoint id (32) ‖ issued_ms (8 BE) ‖ expires_ms (8 BE))`.
+  Good for one relay, one mailbox and one delegate, for at most **7 days**.
+- It counts only while `device` registered the mailbox **here** in the last 14 days (the rule for
+  beats), only from the session of the `delegate` endpoint itself, and only if no later
+  registration revoked it.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"delegate","delegations":[…]}` | Show delegations (at most 64 a frame, 1024 a session). The mailboxes taken may then be `fetch`ed, `wait`ed and `watch`ed in this session, and their mail acknowledged |
+| relay → client | `{"t":"delegated","results":[{"mailbox","ok","reason"}]}` | One result each. `reason`: `invalid` (malformed, bad signature, another relay), `not_yours` (for another endpoint), `expired` (past `expires_ms`, longer than 7 days, or issued more than 2 minutes ahead), `not_registered` (the device didn't register here in 14 days, or it was revoked), `full` |
+| client → relay | `{"t":"watch","items":[{"mailbox","since_seq"}],"wait_ms":25000}` | Waits up to 25 s until one of these mailboxes (registered or delegated in this session; at most 256) has mail after its `since_seq`. An owner may use it too |
+| relay → client | `{"t":"ready","mailboxes":["…"]}` | The mailboxes that have mail now; empty when the wait ran out |
+| client → relay | `{"t":"register",…,"revoke_delegates":true}` | New optional field: every delegation of this mailbox issued before now stops counting (sessions that already showed one keep it until they end) |
+
+Rules:
+
+- A delegate can't register the mailbox, change its passes or visibility, announce presence or
+  ask for intro tickets: those stay `forbidden` as for anyone who didn't register.
+- **Stamps.** A delegate's `fetch` adds no `fetched` stamp. Its **acknowledgement** does (a
+  delegate acknowledges only mail a device of the person already got from it), so a sender's
+  `fetched` keeps meaning that one of the person's devices has the mail, and a late copy of
+  acknowledged mail is still answered `duplicate` for 7 days.
+- **Flood protection:** each refused delegation is a strike against the sender, as for refused
+  beats; a blocked sender gets `blocked`.
+- **Clients that don't know delegations are unaffected:** nothing changes in the frames they send
+  or the answers they get. A device that never signs a delegation is never watched by anyone.
+- **Nothing here can loop:** a delegate only reads mail and acknowledges it; the relay never sends
+  mail anywhere on its own.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:

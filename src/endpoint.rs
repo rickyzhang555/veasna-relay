@@ -94,6 +94,7 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
         f.push("presence".into());
         f.push("presence_beat".into());
         f.push("presence_status".into());
+        f.push("delegate".into());
         if assist {
             f.push("assist".into());
         }
@@ -1177,22 +1178,25 @@ impl MailboxService {
         out
     }
 
+    /// `stamp`: add the `fetched` transit stamp (the owner's own session). A delegate's fetch
+    /// adds none; its acknowledgement does, since a delegate acknowledges only mail a device of
+    /// the person already got from it. So a sender's `fetched` keeps meaning "a device has it".
     fn fetch(
         &self,
         mailbox: &str,
         since_seq: u64,
         ack: &[String],
+        stamp: bool,
     ) -> std::result::Result<MailboxFrame, &'static str> {
-        let (mail, next) = self
-            .lock()
-            .fetch(
-                mailbox,
-                since_seq,
-                proto::MAX_FETCH,
-                ack,
-                Some(&self.signer),
-                now_ms(),
-            )
+        let signer: Option<&dyn veasna_mailbox::StampSigner> = if stamp { Some(&self.signer) } else { None };
+        let now = now_ms();
+        let mut store = self.lock();
+        if !stamp && !ack.is_empty() {
+            // A delegate acknowledges what the person's device already got from it.
+            store.stamp_fetched(mailbox, ack, &self.signer, now);
+        }
+        let (mail, next) = store
+            .fetch(mailbox, since_seq, proto::MAX_FETCH, ack, signer, now)
             .map_err(|_| "not a registered mailbox")?;
         self.counters
             .fetched
@@ -1224,6 +1228,65 @@ impl MailboxService {
     }
 
     /// Deletes a mailbox's mail: (envelopes, bytes).
+    /// Checks delegations shown by `shown_by` (the session's endpoint) and returns one result
+    /// each; the mailboxes taken go into `delegated`.
+    fn delegate(
+        &self,
+        items: Vec<veasna_mailbox::delegate::Delegation>,
+        shown_by: &[u8; 32],
+        delegated: &mut HashSet<String>,
+    ) -> Vec<veasna_mailbox::delegate::DelegateResult> {
+        use veasna_mailbox::delegate::{
+            DelegateRefusal, DelegateResult, MAX_PER_FRAME, MAX_PER_SESSION, check_token,
+        };
+        let now = now_ms();
+        let relay_id = veasna_mailbox::StampSigner::holder_public(&self.signer);
+        let mut out = Vec::new();
+        for d in items.into_iter().take(MAX_PER_FRAME) {
+            let r = check_token(&d, &relay_id, shown_by, now).and_then(|tag| {
+                if self.lock().may_delegate(&tag, &d.device, d.issued_ms, now) {
+                    Ok(tag)
+                } else {
+                    Err(DelegateRefusal::NotRegistered)
+                }
+            });
+            out.push(match r {
+                Ok(tag) if delegated.len() < MAX_PER_SESSION || delegated.contains(&tag) => {
+                    delegated.insert(tag.clone());
+                    DelegateResult {
+                        mailbox: tag,
+                        ok: true,
+                        reason: String::new(),
+                    }
+                }
+                Ok(tag) => DelegateResult {
+                    mailbox: tag,
+                    ok: false,
+                    reason: "full".into(),
+                },
+                Err(e) => {
+                    self.counters.note_refusal(&format!("delegate_{}", e.as_str()));
+                    DelegateResult {
+                        mailbox: d.mailbox.trim().to_lowercase(),
+                        ok: false,
+                        reason: e.as_str().into(),
+                    }
+                }
+            });
+        }
+        out
+    }
+
+    /// The mailboxes among `items` that have mail after their `since_seq`.
+    fn ready(&self, items: &[veasna_mailbox::delegate::WatchItem]) -> Vec<String> {
+        let s = self.lock();
+        items
+            .iter()
+            .filter(|i| s.last_seq(&i.mailbox) > i.since_seq)
+            .map(|i| i.mailbox.trim().to_lowercase())
+            .collect()
+    }
+
     pub fn admin_clear(&self, tag: &str) -> (usize, usize) {
         let r = self.lock().clear_mailbox(tag);
         self.save();
@@ -1394,6 +1457,8 @@ async fn serve_session(
     // The device that registered each of `own` (presence announces it).
     let mut own_dev: std::collections::HashMap<String, [u8; 32]> = std::collections::HashMap::new();
     let mut announced = false;
+    // `delegate`: mailboxes another device let this endpoint watch (fetch, wait, ack only).
+    let mut delegated: HashSet<String> = HashSet::new();
     let endpoint_id: [u8; 32] = *conn.remote_id().as_bytes();
     let mut rs = RepSession {
         peer: sender.clone(),
@@ -1499,6 +1564,7 @@ async fn serve_session(
                         pq_key,
                         pq_sig,
                         visibility,
+                        revoke_delegates,
                     } => match mb.register(
                         &cert,
                         &sig,
@@ -1511,6 +1577,9 @@ async fn serve_session(
                         Ok(r) => {
                             if let MailboxFrame::Registered { mailbox, root, .. } = &r {
                                 own.insert(mailbox.clone());
+                                if revoke_delegates {
+                                    mb.lock().revoke_delegations(mailbox, now_ms());
+                                }
                                 if !visibility.trim().is_empty() {
                                     mb.lock().set_visibility(
                                         mailbox,
@@ -1574,22 +1643,29 @@ async fn serve_session(
                         mailbox: m,
                         since_seq,
                         ack,
-                    } if own.contains(&m.trim().to_lowercase()) => match mb.fetch(&m, since_seq, &ack) {
-                        Ok(f) => serde_json::to_value(f)?,
-                        Err(e) => err("refused", e),
-                    },
+                    } if own.contains(&m.trim().to_lowercase())
+                        || delegated.contains(&m.trim().to_lowercase()) =>
+                    {
+                        match mb.fetch(&m, since_seq, &ack, own.contains(&m.trim().to_lowercase())) {
+                            Ok(f) => serde_json::to_value(f)?,
+                            Err(e) => err("refused", e),
+                        }
+                    }
                     MailboxFrame::Wait {
                         mailbox: m,
                         since_seq,
                         wait_ms,
-                    } if own.contains(&m.trim().to_lowercase()) => {
+                    } if own.contains(&m.trim().to_lowercase())
+                        || delegated.contains(&m.trim().to_lowercase()) =>
+                    {
+                        let stamp = own.contains(&m.trim().to_lowercase());
                         let deadline = tokio::time::Instant::now()
                             + Duration::from_millis(wait_ms.min(proto::MAX_WAIT_MS));
                         loop {
                             let woke = mb.new_mail.notified();
                             tokio::pin!(woke);
                             woke.as_mut().enable();
-                            let f = match mb.fetch(&m, since_seq, &[]) {
+                            let f = match mb.fetch(&m, since_seq, &[], stamp) {
                                 Ok(f) => f,
                                 Err(e) => break err("refused", e),
                             };
@@ -1602,6 +1678,53 @@ async fn serve_session(
                     }
                     MailboxFrame::Fetch { .. } | MailboxFrame::Wait { .. } => {
                         err("forbidden", "register this mailbox in this session first")
+                    }
+                    MailboxFrame::Delegate { delegations } => {
+                        // Flood protection as for beats: a blocked sender gets `blocked`, and each
+                        // refused delegation is a strike.
+                        let now = now_ms();
+                        if mb.flood_blocked(&sender, ctx.client_ip, now) {
+                            err("blocked", "too many refused frames; try again later")
+                        } else {
+                            let results = mb.delegate(delegations, &endpoint_id, &mut delegated);
+                            let refused = results.iter().filter(|r| !r.ok).count() as u32;
+                            if refused > 0 {
+                                mb.strike(&sender, ctx.client_ip, refused, now);
+                            }
+                            serde_json::to_value(MailboxFrame::Delegated { results })?
+                        }
+                    }
+                    MailboxFrame::Watch { items, wait_ms } => {
+                        let items: Vec<_> = items
+                            .into_iter()
+                            .take(veasna_mailbox::delegate::MAX_WATCH)
+                            .map(|mut i| {
+                                i.mailbox = i.mailbox.trim().to_lowercase();
+                                i
+                            })
+                            .collect();
+                        if items
+                            .iter()
+                            .any(|i| !own.contains(&i.mailbox) && !delegated.contains(&i.mailbox))
+                        {
+                            err(
+                                "forbidden",
+                                "register or delegate each mailbox in this session first",
+                            )
+                        } else {
+                            let deadline = tokio::time::Instant::now()
+                                + Duration::from_millis(wait_ms.min(proto::MAX_WAIT_MS));
+                            loop {
+                                let woke = mb.new_mail.notified();
+                                tokio::pin!(woke);
+                                woke.as_mut().enable();
+                                let ready = mb.ready(&items);
+                                if !ready.is_empty() || tokio::time::Instant::now() >= deadline {
+                                    break serde_json::to_value(MailboxFrame::Ready { mailboxes: ready })?;
+                                }
+                                let _ = tokio::time::timeout_at(deadline, woke).await;
+                            }
+                        }
                     }
                     MailboxFrame::Announce {
                         mailbox: m,
