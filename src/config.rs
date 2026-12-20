@@ -262,6 +262,61 @@ pub struct EndpointSection {
     /// PROTOCOL.md `admin`). On by default; nobody is an admin until the host makes an invite.
     #[serde(default)]
     pub admin: AdminSection,
+    /// `[endpoint.stickers]`: P2P sticker packs kept for their creators (PROTOCOL.md `stickers`).
+    /// On by default with the mailbox; a relay short of disk turns it off.
+    #[serde(default)]
+    pub stickers: StickersSection,
+}
+
+/// `[endpoint.stickers]` — P2P sticker packs (veasna-core PROTOCOL.md §5.6.3).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StickersSection {
+    /// Keep packs (default `true`; needs the mailbox). Off: no `stickers` feature, and
+    /// `/stickers/` answers 404.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Where packs and files live.
+    #[serde(default = "default_stickers_dir")]
+    pub dir: PathBuf,
+    /// A pack nobody used (published, or read it or one of its files) for this many days is
+    /// dropped with its files (default 30).
+    #[serde(default = "default_stickers_keep_days")]
+    pub keep_days: u32,
+    /// Most bytes of sticker files kept, in MiB (default 2048).
+    #[serde(default = "default_stickers_max_mib")]
+    pub max_mib: u64,
+    /// Most packs one person keeps here (default 5).
+    #[serde(default = "default_stickers_packs")]
+    pub packs_per_root: usize,
+}
+
+impl Default for StickersSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: default_stickers_dir(),
+            keep_days: default_stickers_keep_days(),
+            max_mib: default_stickers_max_mib(),
+            packs_per_root: default_stickers_packs(),
+        }
+    }
+}
+
+fn default_stickers_dir() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/stickers")
+}
+
+fn default_stickers_keep_days() -> u32 {
+    30
+}
+
+fn default_stickers_max_mib() -> u64 {
+    2048
+}
+
+fn default_stickers_packs() -> usize {
+    5
 }
 
 /// `[endpoint.admin]` — relay admins: devices linked with a one-time invite made on the host
@@ -622,6 +677,7 @@ impl Default for EndpointSection {
             reputation: ReputationSection::default(),
             presence: PresenceSection::default(),
             admin: AdminSection::default(),
+            stickers: StickersSection::default(),
         }
     }
 }

@@ -168,6 +168,17 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
     let stats = Arc::new(crate::stats::StatsHub::new());
     let triggers = crate::admin::ReloadTriggers::default();
 
+    // P2P sticker packs: written over the endpoint's mailbox sessions, read over the front's HTTPS.
+    let stickers = if cfg.endpoint.enabled && cfg.endpoint.mailbox.enabled && cfg.endpoint.stickers.enabled {
+        let key = crate::endpoint::load_or_create_key(&cfg.endpoint.secret_key_file)?;
+        Some(Arc::new(crate::stickers::StickerService::open(
+            &cfg.endpoint.stickers,
+            key.to_bytes(),
+        )))
+    } else {
+        None
+    };
+
     let mut file_store = None;
     let (server, front, file_reloader) = if cfg.files.enabled {
         let (store, file_reloader) = files::init_and_spawn(&cfg.files, triggers.files.clone());
@@ -184,7 +195,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
         let upstream = server
             .http_addr()
             .ok_or_else(|| anyhow!("inner relay did not bind an HTTP address"))?;
-        let front = front::spawn(cfg, upstream, store, front_tls).await?;
+        let front = front::spawn(cfg, upstream, store, front_tls, stickers.clone()).await?;
         (server, Some(front), file_reloader)
     } else {
         let server_config = build_server_config(cfg, access.clone()).await?;
@@ -226,6 +237,7 @@ pub async fn start(cfg: &Config) -> Result<RunningRelay> {
             access.clone(),
             stats.clone(),
             triggers.clone(),
+            stickers.clone(),
         )
         .await?;
         if let (Some(store), Some(url)) = (&file_store, &cfg.endpoint.public_url) {

@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+- **Stickers** (`stickers`, veasna-core PROTOCOL.md §5.6.3, ImCloud nokor #335): relays keep P2P sticker packs for the people who publish them. A device that registered its mailbox publishes a signed pack document (`stk_put`) and its WebP files (`stk_file`, each checked against the pack); anyone reads them over HTTPS at `/stickers/p/<root>/<pack>` and `/stickers/f/<sha256>`. The relay signs a first-seen claim for each file, so a pack that copies someone's art shows who had it first. Packs stay 30 days after their last use, 5 a person, 2 GiB in all. On by default with the mailbox; `[endpoint.stickers] enabled = false` turns it off. The crate gains `stickers`. Additive: clients that don't use it see no change.
+
 - **Delegations** (`delegate`, ImCloud nokor "Relay Link"): a device that registered its mailbox can sign a delegation (≤ 7 days, one relay, one mailbox, one delegate endpoint) so another endpoint, such as its LAN agent, may `fetch`, `wait` and acknowledge that mailbox, plus a new `watch` frame that waits on up to 256 mailboxes at once (`ready`). A delegate's fetch adds no `fetched` stamp; its acknowledgement does. `register` gains optional `revoke_delegates`. The crate gains `delegate`. Additive: clients that don't use it, including Veasna Messenger Lite, see no change (test `lite_keeps_working_with_a_delegate_on_the_same_mailbox`).
 
 - The mailbox index (`mailbox.json`, tens of MB on a busy relay) is now written to disk as it is made instead of being built whole in memory first every 30 s, which kept tens of MB of heap in use (issue #47). Same file, no config change.

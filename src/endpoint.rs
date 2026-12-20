@@ -199,6 +199,8 @@ pub struct EndpointHandle {
     pub reputation: Option<Arc<RepService>>,
     /// Relay admin, when `[endpoint.admin] enabled` (the default).
     pub admin: Option<Arc<crate::admin::AdminService>>,
+    /// P2P sticker packs, when `[endpoint.stickers] enabled` (the default) with the mailbox.
+    pub stickers: Option<Arc<crate::stickers::StickerService>>,
     /// Open sessions are the permits taken from this semaphore of `max_sessions`.
     pub sessions: Arc<Semaphore>,
     pub max_sessions: usize,
@@ -226,6 +228,9 @@ impl EndpointHandle {
         if self.mailbox.as_ref().is_some_and(|m| m.mesh.is_some()) {
             f.push("presence_mesh".into());
         }
+        if self.stickers.is_some() {
+            f.push("stickers".into());
+        }
         f
     }
 
@@ -242,6 +247,9 @@ impl EndpointHandle {
         }
         if let Some(r) = &self.reputation {
             r.shutdown();
+        }
+        if let Some(s) = &self.stickers {
+            s.save();
         }
         self.endpoint.close().await;
     }
@@ -339,6 +347,7 @@ pub async fn spawn(
     access: Arc<RelayAccess>,
     hub: Arc<crate::stats::StatsHub>,
     reload: crate::admin::ReloadTriggers,
+    stickers: Option<Arc<crate::stickers::StickerService>>,
 ) -> Result<EndpointHandle> {
     let key = load_or_create_key(&cfg.secret_key_file)?;
     access.allow_own(key.public());
@@ -426,6 +435,12 @@ pub async fn spawn(
     let mb = mailbox.clone();
     let rdv = rendezvous.clone();
     let rp = reputation.clone();
+    // Sticker packs ride on the mailbox: the publisher proves who they are by registering.
+    let stickers = if mailbox.is_some() { stickers } else { None };
+    if let Some(s) = &stickers {
+        rep_tasks.push(s.spawn());
+    }
+    let st = stickers.clone();
     let next_session = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let task = tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
@@ -434,6 +449,7 @@ pub async fn spawn(
             let mb = mb.clone();
             let rdv = rdv.clone();
             let rp = rp.clone();
+            let st = st.clone();
             let ad = ad.clone();
             let id = next_session.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tokio::spawn(async move {
@@ -452,6 +468,7 @@ pub async fn spawn(
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
                     reputation: rp.as_deref(),
+                    stickers: st.as_deref(),
                     admin: ad.as_deref(),
                     client_ip: access.client_ip(&peer),
                 };
@@ -482,6 +499,7 @@ pub async fn spawn(
         mailbox = mailbox.is_some(),
         rendezvous = rendezvous.is_some(),
         reputation = reputation.is_some(),
+        stickers = stickers.is_some(),
         "ImCloud relay endpoint on (imcloud/relay/1)"
     );
     Ok(EndpointHandle {
@@ -491,6 +509,7 @@ pub async fn spawn(
         rendezvous,
         reputation,
         admin,
+        stickers,
         sessions: sessions_out,
         max_sessions,
         rep_tasks,
@@ -1384,6 +1403,7 @@ struct SessionCtx<'a> {
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
     reputation: Option<&'a RepService>,
+    stickers: Option<&'a crate::stickers::StickerService>,
     admin: Option<&'a crate::admin::AdminService>,
     /// Where the client connected from, when the relay knows (trusted front).
     client_ip: Option<std::net::IpAddr>,
@@ -1468,6 +1488,8 @@ async fn serve_session(
     };
     // Reputation level of the identities registered in this session (sets the relay file size).
     let mut level: Option<u8> = None;
+    // People whose mailbox this session registered: they may publish sticker packs.
+    let mut sticker_roots: Vec<[u8; 32]> = Vec::new();
     loop {
         let max = if version >= proto::MAILBOX_VERSION {
             match level.and_then(veasna_mailbox::reputation::Level::from_u8) {
@@ -1510,6 +1532,9 @@ async fn serve_session(
                 if mailbox.is_some_and(|m| m.mesh.is_some()) && version >= proto::MAILBOX_VERSION {
                     f.push("presence_mesh".into());
                 }
+                if ctx.stickers.is_some() && version >= proto::MAILBOX_VERSION {
+                    f.push("stickers".into());
+                }
                 serde_json::to_value(Frame::Welcome {
                     v: version,
                     features: f,
@@ -1534,6 +1559,16 @@ async fn serve_session(
                 ctx.reputation
                     .unwrap_or_else(|| unreachable!())
                     .handle(f, &mut rs)
+            }
+            Err(_)
+                if ctx.stickers.is_some()
+                    && version >= proto::MAILBOX_VERSION
+                    && crate::stickers::StickerFrame::parse(&v).is_some() =>
+            {
+                let f = crate::stickers::StickerFrame::parse(&v).unwrap_or_else(|| unreachable!());
+                ctx.stickers
+                    .unwrap_or_else(|| unreachable!())
+                    .handle(f, &sticker_roots)
             }
             Err(_)
                 if ctx.rendezvous.is_some()
@@ -1590,6 +1625,9 @@ async fn serve_session(
                                     .and_then(|raw| veasna_mailbox::verify_device_cert(&raw, now_ms()))
                                 {
                                     own_dev.insert(mailbox.clone(), c.device_sign_pub);
+                                    if !sticker_roots.contains(&c.root_pub) {
+                                        sticker_roots.push(c.root_pub);
+                                    }
                                 }
                                 if let (Some(rp), Some(root)) =
                                     (ctx.reputation, mhex::decode_array::<32>(root))

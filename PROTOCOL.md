@@ -416,6 +416,52 @@ Rules:
 - **Nothing here can loop:** a delegate only reads mail and acknowledges it; the relay never sends
   mail anywhere on its own.
 
+### Stickers (`stickers`)
+
+Offered with the mailbox unless the relay turns it off (`[endpoint.stickers] enabled = false`;
+features include `"stickers"`). The relay keeps **P2P sticker packs** for the people who publish
+them, so a sticker from a pack that lives on no server can still be shown to anyone. The pack
+document, its signature and the claim are in veasna-core PROTOCOL.md §5.6.3; the open crate's
+`stickers` module checks them.
+
+**Writing** needs a mailbox session in which the publisher registered their own mailbox (a
+`register` with their device certificate). Files travel as hex.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"stk_put","doc":"…","cert":"…","sig":"…"}` | Publish a pack: `doc` the pack document exactly as signed (at most 64 KiB), `cert` the signing device's certificate, `sig` its signature. A newer `version` replaces the pack; the same version with the same bytes is a no-op |
+| relay → client | `{"t":"stk_put_ok","missing":["sha256",…],"claims":["…"]}` | The files the relay doesn't hold yet, and a first-seen claim for each file this person published here first |
+| client → relay | `{"t":"stk_file","sha256":"…","data":"…"}` | One file of a pack published here: kept only when its length, SHA-256 and WebP header match the pack (`stk_ok`) |
+| client → relay | `{"t":"stk_remove","root":"…","pack":"…"}` | Take a pack down (`root` optional: the first person registered in the session) → `stk_ok` |
+| client → relay | `{"t":"stk_mine"}` | This session's people's packs here → `{"t":"stk_mine","packs":[{"key","version","used_ms"}]}` |
+
+Errors: `invalid` (the document breaks a rule, the signature or certificate doesn't check, or a
+file doesn't match), `forbidden` (the person didn't register here in this session, or no pack of
+theirs lists the file), `stale` (a newer version, or other bytes for this version, is kept),
+`quota` (the person keeps the most packs allowed), `full` (the relay's sticker space is full).
+
+**Reading** is plain HTTPS on the relay's address, for anyone, as on a Nokor IM Main Server:
+
+| Request | Answer |
+|---|---|
+| `GET /stickers/p/<root>/<pack>` | `{doc, cert, sig, claims, files}`: the signed document, the relay's claim for each of its files (whoever published that file here first), and how many files it holds. `ETag`; cached 5 minutes |
+| `GET /stickers/f/<sha256>` | The file (`image/webp`), cached for good |
+
+Both answer 404 when the relay doesn't keep the pack or file, or keeps no stickers.
+
+**Claims.** The first time any pack here lists a file, the relay records the publisher and the
+time, for good. A claim is `relay (32) ‖ file sha256 (32) ‖ root (32) ‖ first_ms (8 BE) ‖ sig
+(64)`, `sig = Ed25519(relay endpoint key, "veasna-stclaim-v1\0" ‖ the first 104 bytes)`. A pack
+that copies someone else's picture shows the other person in that file's claim.
+
+**Keeping.** A pack and its files stay while they are used: publishing it, and every read of the
+pack or of one of its files, keeps it for `keep_days` (30) more. A file no kept pack lists goes a
+day after it came. Limits: 5 packs a person (`packs_per_root`), 100 stickers a pack, 256 KiB a
+file, `max_mib` (2048) in all. Writes count against the session's frame limits like any other.
+
+**Nothing here can loop:** the relay sends nothing anywhere on its own, and a read only renews the
+pack it reads.
+
 ## Version 3: rendezvous slots (`rendezvous`)
 
 Offered with `[endpoint.rendezvous] enabled = true`. Two apps that share a short code meet here:

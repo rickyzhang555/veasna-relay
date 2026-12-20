@@ -55,6 +55,7 @@ struct Routes {
     store: Arc<FileStore>,
     upstream: SocketAddr,
     pkarr: Option<Arc<str>>,
+    stickers: Option<Arc<crate::stickers::StickerService>>,
 }
 
 /// `/pkarr` and everything below it.
@@ -211,12 +212,14 @@ pub async fn spawn(
     upstream: SocketAddr,
     store: Arc<FileStore>,
     tls: Option<(FrontTls, Option<JoinHandle<()>>)>,
+    stickers: Option<Arc<crate::stickers::StickerService>>,
 ) -> Result<FrontHandle> {
     let mut tasks = Vec::new();
     let routes = Routes {
         store,
         upstream,
         pkarr: cfg.files.pkarr_upstream.as_deref().map(Arc::from),
+        stickers,
     };
 
     match (&cfg.tls, tls) {
@@ -379,6 +382,11 @@ where
             let path = req.uri().path();
             if files::is_discovery_path(path) {
                 Ok::<_, Infallible>(full_body(files::respond(&routes.store, &req)))
+            } else if path.starts_with("/stickers/") {
+                Ok::<_, Infallible>(with_cors(full_body(sticker_response(
+                    routes.stickers.as_deref(),
+                    &req,
+                ))))
             } else if let (Some(pkarr), true) = (&routes.pkarr, is_pkarr_path(path)) {
                 Ok::<_, Infallible>(proxy_pkarr(pkarr, peer, req).await)
             } else {
@@ -403,6 +411,63 @@ where
     if let Err(e) = conn.await {
         tracing::debug!("front connection: {e}");
     }
+}
+
+/// `GET /stickers/p/<root>/<pack>` and `GET /stickers/f/<sha256>` (PROTOCOL.md `stickers`).
+fn sticker_response<B>(
+    st: Option<&crate::stickers::StickerService>,
+    req: &Request<B>,
+) -> Response<Full<Bytes>> {
+    let not_found = || {
+        let mut r = Response::new(Full::new(Bytes::from_static(b"not found")));
+        *r.status_mut() = StatusCode::NOT_FOUND;
+        r
+    };
+    let Some(st) = st else { return not_found() };
+    if req.method() != hyper::Method::GET && req.method() != hyper::Method::HEAD {
+        let mut r = Response::new(Full::new(Bytes::new()));
+        *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        return r;
+    }
+    let parts: Vec<&str> = req
+        .uri()
+        .path()
+        .trim_start_matches("/stickers/")
+        .split('/')
+        .collect();
+    let (body, ctype, cache, etag) = match parts.as_slice() {
+        ["f", sha] => match st.read_file(&sha.to_ascii_lowercase()) {
+            Some(b) => (b, "image/webp", "public, max-age=31536000, immutable", None),
+            None => return not_found(),
+        },
+        ["p", root, pack] => match st.read_pack(&root.to_ascii_lowercase(), pack) {
+            Some(b) => {
+                let tag = crate::stickers::etag(&b);
+                (b, "application/json", "public, max-age=300", Some(tag))
+            }
+            None => return not_found(),
+        },
+        _ => return not_found(),
+    };
+    if let Some(tag) = &etag
+        && req
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            == Some(tag.as_str())
+    {
+        let mut r = Response::new(Full::new(Bytes::new()));
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        return r;
+    }
+    let mut r = Response::new(Full::new(Bytes::from(body)));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(ctype));
+    h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
+    if let Some(tag) = etag.and_then(|t| header::HeaderValue::from_str(&t).ok()) {
+        h.insert(header::ETAG, tag);
+    }
+    r
 }
 
 /// Passes a `/pkarr` request to the address server: bodies over [`PKARR_MAX_BODY`] are refused,
