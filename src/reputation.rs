@@ -23,10 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use iroh::{
-    Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
-    endpoint::presets,
-};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr};
 use tokio::task::JoinHandle;
 use veasna_mailbox::{
     hex as mhex,
@@ -612,8 +609,29 @@ impl RepService {
         Ok(applied)
     }
 
-    /// Starts the background work: sync with the peers and upkeep.
-    pub fn spawn(self: &Arc<Self>, key: SecretKey) -> Vec<JoinHandle<()>> {
+    /// The peer relays' URLs (for the shared peer client endpoint).
+    pub fn peer_urls(&self) -> Vec<RelayUrl> {
+        self.peers()
+            .iter()
+            .filter_map(|p| {
+                p.split_once('@')
+                    .and_then(|(_, u)| crate::endpoint::peer_relay_url(u))
+            })
+            .collect()
+    }
+
+    fn peers(&self) -> Vec<String> {
+        self.cfg
+            .peers
+            .iter()
+            .filter(|p| !p.starts_with(&mhex::encode(&self.me)))
+            .cloned()
+            .collect()
+    }
+
+    /// Starts the background work: upkeep, and sync with the peers over `client` (the relay's
+    /// one peer client endpoint; `None`: no sync).
+    pub fn spawn(self: &Arc<Self>, client: Option<Endpoint>) -> Vec<JoinHandle<()>> {
         let mut tasks = Vec::new();
         let me = self.clone();
         tasks.push(tokio::spawn(async move {
@@ -623,41 +641,13 @@ impl RepService {
                 me.tick();
             }
         }));
-        let peers: Vec<String> = self
-            .cfg
-            .peers
-            .iter()
-            .filter(|p| !p.starts_with(&mhex::encode(&self.me)))
-            .cloned()
-            .collect();
-        if peers.is_empty() {
+        let peers = self.peers();
+        let Some(client) = client.filter(|_| !peers.is_empty()) else {
             return tasks;
-        }
+        };
         let me = self.clone();
         let every = Duration::from_secs(self.cfg.sync_secs.max(10));
         tasks.push(tokio::spawn(async move {
-            let map = RelayMap::empty();
-            for p in &peers {
-                if let Some(u) = p
-                    .split_once('@')
-                    .and_then(|(_, u)| crate::endpoint::peer_relay_url(u))
-                {
-                    map.insert(u.clone(), Arc::new(iroh_relay::RelayConfig::new(u, None)));
-                }
-            }
-            let client = match Endpoint::builder(presets::Minimal)
-                .secret_key(key)
-                .relay_mode(RelayMode::Custom(map))
-                .clear_ip_transports()
-                .bind()
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("reputation sync off: cannot start a client endpoint: {e}");
-                    return;
-                }
-            };
             let mut t = tokio::time::interval(every);
             loop {
                 t.tick().await;

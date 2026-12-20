@@ -10,10 +10,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
-use iroh::{
-    Endpoint, EndpointAddr, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
-    endpoint::presets,
-};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr};
 use tokio::sync::{Mutex, OnceCell};
 use veasna_mailbox::{
     hex as mhex,
@@ -41,7 +38,6 @@ struct Peer {
 /// The presence peers of one relay and the sessions to them.
 pub struct PresenceMesh {
     peers: Vec<Peer>,
-    key: SecretKey,
     client: OnceCell<Endpoint>,
 }
 
@@ -71,7 +67,6 @@ impl PresenceMesh {
         (!peers.is_empty()).then(|| {
             Arc::new(Self {
                 peers,
-                key: key.clone(),
                 client: OnceCell::new(),
             })
         })
@@ -83,25 +78,20 @@ impl PresenceMesh {
         self.peers.iter().map(|p| p.id_hex.clone()).collect()
     }
 
+    /// The peer relays' URLs (for the shared peer client endpoint).
+    pub fn peer_urls(&self) -> Vec<iroh::RelayUrl> {
+        self.peers.iter().map(|p| p.url.clone()).collect()
+    }
+
+    /// Uses `client` (the relay's one peer client endpoint) for every peer session.
+    pub fn set_client(&self, client: Endpoint) {
+        let _ = self.client.set(client);
+    }
+
     async fn client(&self) -> Result<&Endpoint> {
         self.client
-            .get_or_try_init(|| async {
-                let map = RelayMap::empty();
-                for p in &self.peers {
-                    map.insert(
-                        p.url.clone(),
-                        Arc::new(iroh_relay::RelayConfig::new(p.url.clone(), None)),
-                    );
-                }
-                Endpoint::builder(presets::Minimal)
-                    .secret_key(self.key.clone())
-                    .relay_mode(RelayMode::Custom(map))
-                    .clear_ip_transports()
-                    .bind()
-                    .await
-                    .map_err(|e| anyhow!("presence mesh: cannot start a client endpoint: {e}"))
-            })
-            .await
+            .get()
+            .ok_or_else(|| anyhow!("presence mesh: no peer client endpoint"))
     }
 
     async fn open(&self, p: &Peer) -> Result<KeepAlive> {

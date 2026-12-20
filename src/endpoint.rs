@@ -314,6 +314,21 @@ pub fn peer_relay_url(raw: &str) -> Option<RelayUrl> {
     base.parse().ok()
 }
 
+/// The endpoint this relay calls its peer relays from: their relays only, no IP transports.
+async fn peer_client(key: &SecretKey, urls: &[RelayUrl]) -> Result<Endpoint> {
+    let map = RelayMap::empty();
+    for u in urls {
+        map.insert(u.clone(), Arc::new(iroh_relay::RelayConfig::new(u.clone(), None)));
+    }
+    Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
+        .relay_mode(RelayMode::Custom(map))
+        .clear_ip_transports()
+        .bind()
+        .await
+        .map_err(|e| anyhow!("cannot start the peer client endpoint: {e}"))
+}
+
 /// Starts the endpoint. `local_relay` is a URL of this relay the endpoint can reach (loopback);
 /// clients reach it through `cfg.public_url`, since a relay forwards by endpoint id whichever
 /// URL each side used.
@@ -342,11 +357,31 @@ pub async fn spawn(
         .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
     let reputation = (mailbox.is_some() && cfg.reputation.enabled)
         .then(|| Arc::new(RepService::open(&cfg.reputation, &key)));
-    let mut rep_tasks = reputation
-        .as_ref()
-        .map(|r| r.spawn(key.clone()))
-        .unwrap_or_default();
-    if let Some(mesh) = mailbox.as_ref().and_then(|m| m.mesh.clone()) {
+    // One client endpoint for every call to a peer relay (presence mesh and reputation sync).
+    // It carries this relay's key, so two of them would each hold a connection to the peer's
+    // relay under the same endpoint id and knock each other off it (veasna-relay#47).
+    let mesh = mailbox.as_ref().and_then(|m| m.mesh.clone());
+    let mut peer_urls: Vec<RelayUrl> = mesh.as_ref().map(|m| m.peer_urls()).unwrap_or_default();
+    if let Some(r) = &reputation {
+        peer_urls.extend(r.peer_urls());
+    }
+    let peer_client = if peer_urls.is_empty() {
+        None
+    } else {
+        match peer_client(&key, &peer_urls).await {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!("peer relays off: {e:#}");
+                None
+            }
+        }
+    };
+    let mut rep_tasks = match (&reputation, &peer_client) {
+        (Some(r), client) => r.spawn(client.clone()),
+        _ => Vec::new(),
+    };
+    if let (Some(mesh), Some(client)) = (mesh, &peer_client) {
+        mesh.set_client(client.clone());
         rep_tasks.push(mesh.spawn());
     }
     let map = RelayMap::empty();
