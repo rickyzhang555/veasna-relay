@@ -1035,18 +1035,25 @@ impl MailboxService {
 
     /// Writes the snapshot when something changed (to a temporary file, then renamed).
     pub fn save(&self) {
-        let snap = {
-            let mut s = self.lock();
-            if !s.is_dirty() {
-                return;
-            }
-            s.snapshot()
-        };
+        let mut s = self.lock();
+        if !s.is_dirty() {
+            return;
+        }
         let tmp = self.state_file.with_extension("json.tmp");
         if let Some(dir) = self.state_file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let r = std::fs::write(&tmp, &snap).and_then(|_| std::fs::rename(&tmp, &self.state_file));
+        // Streamed straight to the file through a small buffer, not built as one big Vec.
+        let r = std::fs::File::create(&tmp)
+            .and_then(|f| {
+                let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
+                s.write_snapshot(&mut w).map_err(std::io::Error::other)?;
+                use std::io::Write as _;
+                w.flush()?;
+                w.into_inner().map(drop).map_err(|e| e.into_error())
+            })
+            .and_then(|_| std::fs::rename(&tmp, &self.state_file));
+        drop(s);
         if let Err(e) = r {
             tracing::warn!("cannot save {}: {e}", self.state_file.display());
         }
