@@ -88,6 +88,9 @@ pub enum MailboxFrame {
         /// `contacts` (the default) or `none`. Empty keeps what an earlier registration set.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         visibility: String,
+        /// `delegate`: void every delegation of this mailbox issued before now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        revoke_delegates: bool,
     },
     Registered {
         mailbox: String,
@@ -128,6 +131,24 @@ pub enum MailboxFrame {
         mailbox: String,
         items: Vec<MailItem>,
         next_seq: u64,
+    },
+    /// `delegate` feature: delegations this session's endpoint shows, so it may `fetch`, `wait`,
+    /// `watch` and acknowledge those mailboxes ([`crate::delegate`]). At most 64 a frame.
+    Delegate {
+        delegations: Vec<crate::delegate::Delegation>,
+    },
+    Delegated {
+        results: Vec<crate::delegate::DelegateResult>,
+    },
+    /// `delegate` feature: waits up to `wait_ms` (≤ 25 s) until one of these mailboxes (registered
+    /// or delegated in this session; at most 256) has mail after its `since_seq`.
+    Watch {
+        items: Vec<crate::delegate::WatchItem>,
+        wait_ms: u64,
+    },
+    /// The watched mailboxes that have mail now (empty when the wait ran out).
+    Ready {
+        mailboxes: Vec<String>,
     },
     /// A sender asking where its mail is: the stamps held for these envelope ids.
     Stamps {

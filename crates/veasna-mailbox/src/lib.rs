@@ -9,12 +9,13 @@
 //! This crate has no networking. It is shared by:
 //! - `veasna-relay` (the `mailbox` feature of the `imcloud/relay/1` protocol, see `PROTOCOL.md`),
 //! - ImCloud's Mini LAN Agent (mailbox helper mode), and
-//! - clients, for passes, registration signatures and checking stamps.
+//! - clients, for passes, registration signatures, delegations and checking stamps.
 //!
 //! Formats are byte for byte those of ImCloud (docs/SPEC.md §6.23.2, §6.23.8.5, §6.23.17).
 
 pub mod admin;
 pub mod cert;
+pub mod delegate;
 pub mod hex;
 pub mod intro;
 pub mod ledger;

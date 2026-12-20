@@ -126,6 +126,7 @@ async fn secured_mailbox_round_trip() {
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: String::new(),
+            revoke_delegates: false,
         })
         .await;
     assert!(refused.is_err());
@@ -138,6 +139,7 @@ async fn secured_mailbox_round_trip() {
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: String::new(),
+            revoke_delegates: false,
         })
         .await
         .unwrap();
@@ -166,6 +168,7 @@ async fn secured_mailbox_round_trip() {
         pq_key: pq_key.to_string(),
         pq_sig: pq_sig.to_string(),
         visibility: String::new(),
+        revoke_delegates: false,
     };
     assert!(bob.mailbox(&reg_pq(&pq_key, &other_sig)).await.is_err());
     assert!(bob.mailbox(&reg_pq(&pq_key, &pq_sig)).await.is_ok());
@@ -309,6 +312,7 @@ async fn register(s: &mut KeepAlive, relay_id: &[u8; 32], root: u8) -> (String, 
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: String::new(),
+            revoke_delegates: false,
         })
         .await
         .unwrap();
@@ -455,6 +459,7 @@ async fn presence_is_shown_to_contacts_only() {
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: String::new(),
+            revoke_delegates: false,
         })
         .await
         .unwrap();
@@ -688,6 +693,7 @@ async fn presence_mesh_answers_for_a_device_on_another_relay() {
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: String::new(),
+            revoke_delegates: false,
         })
         .await
         .unwrap();
@@ -812,6 +818,7 @@ async fn beats_and_status_follow_visibility() {
         pq_key: String::new(),
         pq_sig: String::new(),
         visibility: vis.to_string(),
+        revoke_delegates: false,
     };
     let r = bob.mailbox(&reg(bob.challenge().unwrap(), "")).await.unwrap();
     let MailboxFrame::Registered { mailbox: tag, .. } = r else {
@@ -1017,6 +1024,7 @@ async fn away_beat_wins_over_a_held_session() {
             pq_key: String::new(),
             pq_sig: String::new(),
             visibility: "public".into(),
+            revoke_delegates: false,
         })
         .await
         .unwrap();

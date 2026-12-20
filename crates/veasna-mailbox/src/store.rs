@@ -164,6 +164,10 @@ pub struct Mailbox {
     /// When this person was last online here (beat or session), for "last seen".
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub last_online_ms: i64,
+    /// Delegations (`delegate`) issued before this time are void: set by a registration with
+    /// `revoke_delegates`.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub delegations_from_ms: i64,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -436,6 +440,47 @@ impl Mailboxes {
             .is_some_and(|t| now - *t <= crate::status::STATUS_KEEP_MS)
     }
 
+    /// Whether a delegation for `tag` signed by `device` and issued at `issued_ms` counts: the
+    /// device registered the mailbox here in the last 14 days and no later registration revoked
+    /// delegations ([`crate::delegate`]).
+    pub fn may_delegate(&self, tag: &str, device: &str, issued_ms: i64, now: i64) -> bool {
+        let Some(b) = self.boxes.get(&tag.trim().to_lowercase()) else {
+            return false;
+        };
+        issued_ms >= b.delegations_from_ms
+            && b.devices
+                .get(&device.trim().to_lowercase())
+                .is_some_and(|t| now - *t <= crate::status::STATUS_KEEP_MS)
+    }
+
+    /// Stamps held mail of `mailbox` with these ids as `fetched` (when not yet): a delegate
+    /// acknowledges only mail a device of the person already got from it, so its acknowledgement
+    /// is the pick-up ([`crate::delegate`]). Mail that isn't held is skipped.
+    pub fn stamp_fetched(&mut self, mailbox: &str, ids: &[String], signer: &dyn StampSigner, now: i64) {
+        let Some(tag) = hex::key32(mailbox) else { return };
+        let Some(box_mail) = self.mail.get_mut(&tag) else {
+            return;
+        };
+        for a in ids {
+            let Some(id) = hex::key32(a) else { continue };
+            if let Some(m) = box_mail.values_mut().find(|m| m.id == id)
+                && !m.stamps.iter().any(|s| s.ev == StampEvent::Fetched)
+                && let Some(st) = TransitStamp::sign(signer, &m.id, StampEvent::Fetched, now)
+            {
+                m.stamps.push(st);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Voids every delegation of `tag` issued before `now`.
+    pub fn revoke_delegations(&mut self, tag: &str, now: i64) {
+        if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase()) {
+            b.delegations_from_ms = now;
+            self.dirty = true;
+        }
+    }
+
     /// Sets who may see a person's status.
     pub fn set_visibility(&mut self, tag: &str, v: crate::status::Visibility) {
         if let Some(b) = self.boxes.get_mut(&tag.trim().to_lowercase())
@@ -623,6 +668,7 @@ impl Mailboxes {
             devices: HashMap::new(),
             visibility: Default::default(),
             last_online_ms: 0,
+            delegations_from_ms: 0,
         });
         b.last_seen_ms = now;
         if b.devices.len() < 64 || b.devices.contains_key(&dev) {
