@@ -482,6 +482,17 @@ fn newest_badge_certificate_decides() {
     assert_eq!(l2.badges_of(&ph), 0);
     assert_eq!(l2.honours_of(&ph), l.honours_of(&ph));
 
+    // Early Bird alone: the badge mailbox limits, but no reputation base.
+    let early = honour_at(&OWNER, &p, rep::BADGE_EARLY_BIRD, 4, T0 + 3000);
+    assert_eq!(l.submit(&early, None, Source::Member, T0, None), Ok(Applied::New));
+    assert_eq!(l.badges_of(&ph), rep::BADGE_EARLY_BIRD);
+    assert!(l.has_badge(&ph));
+    assert_eq!(rep::badge_base(l.badges_of(&ph)), rep::badge_base(0));
+    assert_eq!(rep::badge_weight(l.badges_of(&ph), false), None);
+    let none2 = honour_at(&OWNER, &p, 0, 5, T0 + 4000);
+    l.submit(&none2, None, Source::Member, T0, None).unwrap();
+    assert!(!l.has_badge(&ph));
+
     // An untrusted key can't give or take.
     let fake = honour_at(&[0x57; 32], &p, rep::BADGE_OFFICIAL, 9, T0 + 9000);
     assert!(l.submit(&fake, None, Source::Member, T0, None).is_err());

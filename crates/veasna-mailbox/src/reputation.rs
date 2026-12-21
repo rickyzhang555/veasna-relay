@@ -50,7 +50,12 @@ pub const BADGE_SUPPORTER: u32 = 2;
 pub const BADGE_CONTRIBUTOR: u32 = 4;
 pub const BADGE_VERIFIED: u32 = 8;
 pub const BADGE_OFFICIAL: u32 = 16;
-const KNOWN_BADGES: u32 = 0x1f;
+/// Early Bird (nokor 2026-12-21): some of the first people to use the app. It only gets the badge
+/// mailbox limits (owner's call); no reputation base, endorsement weight or quota, and no name keeping.
+pub const BADGE_EARLY_BIRD: u32 = 32;
+/// Badges that count for reputation and name keeping (all but Early Bird).
+pub const RANKED_BADGES: u32 = 0x1f;
+const KNOWN_BADGES: u32 = RANKED_BADGES | BADGE_EARLY_BIRD;
 
 /// The project owner's keys, the only signers of grants, flags, revokes, owner names and moves.
 pub const OWNER_ISSUERS: [&str; 2] = [

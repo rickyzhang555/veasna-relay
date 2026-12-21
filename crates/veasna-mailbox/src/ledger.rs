@@ -1436,7 +1436,7 @@ impl Ledger {
             .names
             .keys()
             .filter(|h| {
-                self.badges_of(h) == 0
+                self.badges_of(h) & rep::RANKED_BADGES == 0
                     && self.active.get(*h).copied().unwrap_or(0) + rep::NAME_INACTIVE_MS < now
             })
             .cloned()
