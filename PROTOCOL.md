@@ -64,6 +64,7 @@ keeps the relay connection alive by keeping a session open and pinging it.
 | Direction | Frame | Meaning |
 |---|---|---|
 | client → relay | `{"t":"hello","v":1}` | First frame: the highest version the client speaks |
+| | `"trace":true` (optional) | This device takes part in a test period: a relay with `[endpoint.trace]` on may write down envelope ids and times of this session. Left out, nothing is written; older relays ignore it |
 | relay → client | `{"t":"welcome","v":1,"features":["keepalive"],"ping_secs":25,"idle_secs":90}` | The version used, the features on, how often to ping, when an idle session closes |
 | client → relay | `{"t":"ping","n":7}` | Keep-alive; send one every `ping_secs` |
 | relay → client | `{"t":"pong","n":7}` | Echo of `n`; the client can time the round trip |

@@ -266,6 +266,52 @@ pub struct EndpointSection {
     /// On by default with the mailbox; a relay short of disk turns it off.
     #[serde(default)]
     pub stickers: StickersSection,
+    /// `[endpoint.trace]`: writes down what happened to each envelope, for a test period. Off by
+    /// default.
+    #[serde(default)]
+    pub trace: TraceSection,
+}
+
+/// `[endpoint.trace]` — what this relay did with each envelope (see `trace.rs`): ids and times in
+/// two private files on this host, never content. For finding lost mail while testing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceSection {
+    /// Record (default `false`). Off at start deletes what was recorded.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Where `trace.log` and `trace.log.1` live.
+    #[serde(default = "default_trace_dir")]
+    pub dir: PathBuf,
+    /// Lines older than this go (hours, at least 2; default 48).
+    #[serde(default = "default_trace_hours")]
+    pub keep_hours: u32,
+    /// Most MiB both files take (at least 2; default 50).
+    #[serde(default = "default_trace_mib")]
+    pub max_mib: u64,
+}
+
+impl Default for TraceSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: default_trace_dir(),
+            keep_hours: default_trace_hours(),
+            max_mib: default_trace_mib(),
+        }
+    }
+}
+
+fn default_trace_dir() -> PathBuf {
+    PathBuf::from("/var/lib/veasna-relay/trace")
+}
+
+fn default_trace_hours() -> u32 {
+    48
+}
+
+fn default_trace_mib() -> u64 {
+    50
 }
 
 /// `[endpoint.stickers]` — P2P sticker packs (veasna-core PROTOCOL.md §5.6.3).
@@ -678,6 +724,7 @@ impl Default for EndpointSection {
             presence: PresenceSection::default(),
             admin: AdminSection::default(),
             stickers: StickersSection::default(),
+            trace: TraceSection::default(),
         }
     }
 }

@@ -18,6 +18,7 @@ pub mod reputation;
 pub mod server;
 pub mod stats;
 pub mod stickers;
+pub mod trace;
 
 pub use access::{AccessMode, RelayAccess};
 pub use config::Config;

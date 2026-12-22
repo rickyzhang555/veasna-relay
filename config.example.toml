@@ -109,6 +109,16 @@ http_bind = "[::]:80"
 # max_mib = 2048        # all sticker files together
 # packs_per_root = 5    # packs one person keeps here
 
+# [endpoint.trace]
+# # For a test period only: writes down what happened to each envelope (its id, when, and the first
+# # 8 digits of the endpoint that sent or fetched it) in two private files here. Never content,
+# # mailboxes, passes or addresses; nothing is sent anywhere. Only sessions whose app asked for it
+# # (`hello` with `trace: true`) are written down. Off deletes them.
+# enabled = false
+# dir = "/var/lib/veasna-relay/trace"
+# keep_hours = 48
+# max_mib = 50
+
 # [endpoint.admin]
 # enabled = true
 # dir = "/var/lib/veasna-relay/admin"
