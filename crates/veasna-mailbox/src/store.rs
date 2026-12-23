@@ -5,7 +5,8 @@
 //!   derived from the certificate's root key, so nobody registers someone else's mailbox.
 //! - Mail is accepted only for registered mailboxes. A secured mailbox (the default) takes mail
 //!   only under one of its listed passes, except a small request inbox per day.
-//! - A registration not used for [`Limits::idle_expiry_ms`] is dropped with its mail; visitor
+//! - A registration not used for [`Limits::idle_expiry_ms`] is dropped with its mail (one never
+//!   used after its first hour, holding none, after [`Limits::unused_expiry_ms`]); visitor
 //!   registrations (local assist in a shop) expire after [`Limits::visitor_expiry_ms`].
 //! - Mail is kept at most [`Limits::mail_ttl_ms`], and deleted when the owner acknowledges it.
 //! - A badge holder's mailbox (the holder marks it with [`Mailboxes::set_badge`] after checking
@@ -29,6 +30,9 @@ use crate::{
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 
+/// A mailbox last used within this long of being made counts as never used.
+pub const FIRST_USE_MS: i64 = HOUR;
+
 /// Limits of one store. The defaults are those of ImCloud's mailbox helpers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +41,10 @@ pub struct Limits {
     pub max_mailboxes: usize,
     /// A registration not used (registered again or fetched) for this long is dropped.
     pub idle_expiry_ms: i64,
+    /// The same for a registration never used after its first hour ([`FIRST_USE_MS`]) that holds no
+    /// mail: someone who tried an app once, or an automated test. Never longer than
+    /// `idle_expiry_ms`.
+    pub unused_expiry_ms: i64,
     /// A visitor's registration (local assist) lasts this long after its last use.
     pub visitor_expiry_ms: i64,
     /// Longest time mail is kept.
@@ -73,6 +81,7 @@ impl Default for Limits {
         Limits {
             max_mailboxes: 20_000,
             idle_expiry_ms: 30 * DAY,
+            unused_expiry_ms: 7 * DAY,
             visitor_expiry_ms: HOUR,
             mail_ttl_ms: 7 * DAY,
             max_envelope_bytes: 256 * 1024,
@@ -535,9 +544,13 @@ impl Mailboxes {
         }
     }
 
-    fn expiry_of(&self, b: &Mailbox) -> i64 {
+    fn expiry_of(&self, tag: &str, b: &Mailbox) -> i64 {
         if b.visitor {
             self.limits.visitor_expiry_ms
+        } else if b.last_seen_ms - b.registered_ms < FIRST_USE_MS
+            && self.mail.get(tag).is_none_or(|m| m.is_empty())
+        {
+            self.limits.unused_expiry_ms.min(self.limits.idle_expiry_ms)
         } else {
             self.limits.idle_expiry_ms
         }
@@ -548,7 +561,7 @@ impl Mailboxes {
         let gone: Vec<String> = self
             .boxes
             .iter()
-            .filter(|(_, b)| b.last_seen_ms + self.expiry_of(b) < now)
+            .filter(|(k, b)| b.last_seen_ms + self.expiry_of(k, b) < now)
             .map(|(k, _)| k.clone())
             .collect();
         for k in gone {
@@ -689,16 +702,13 @@ impl Mailboxes {
                 .filter_map(|p| hex::key32(p))
                 .collect();
         }
+        let b = &self.boxes[&tag];
         let r = Registered {
-            mailbox_hex: tag,
+            expires_after_ms: self.expiry_of(&tag, b),
             root_pub_hex: b.root_hex.clone(),
-            expires_after_ms: if b.visitor {
-                self.limits.visitor_expiry_ms
-            } else {
-                self.limits.idle_expiry_ms
-            },
             secured: b.secured,
             passes: b.passes.len(),
+            mailbox_hex: tag,
         };
         self.dirty = true;
         Ok(r)
@@ -783,7 +793,7 @@ impl Mailboxes {
         let Some(b) = self.boxes.get(&tag) else {
             return PutOutcome::Refused(Refusal::NotRegistered);
         };
-        if b.last_seen_ms + self.expiry_of(b) < now {
+        if b.last_seen_ms + self.expiry_of(&tag, b) < now {
             return PutOutcome::Refused(Refusal::NotRegistered);
         }
         if self.ids.contains_key(&id) {
@@ -1191,7 +1201,7 @@ impl Mailboxes {
                     newest_ms: newest,
                     registered_ms: b.registered_ms,
                     last_seen_ms: b.last_seen_ms,
-                    expires_ms: b.last_seen_ms + self.expiry_of(b),
+                    expires_ms: b.last_seen_ms + self.expiry_of(tag, b),
                     max_mail,
                     max_bytes,
                     secured: b.secured,
@@ -1842,6 +1852,38 @@ mod tests {
         assert!(back.register(&carol, None, false, HOUR + 2).is_ok());
     }
 
+    /// nokor #496: mailboxes made once and never used again filled the relays.
+    #[test]
+    fn a_mailbox_never_used_after_its_first_hour_goes_sooner() {
+        let mut m = Mailboxes::new(Limits::default());
+        let (once, _) = person(10);
+        let (used, used_tag) = person(40);
+        let (waiting, waiting_tag) = person(70);
+        for p in [&once, &used, &waiting] {
+            m.register(p, None, false, 0).unwrap();
+        }
+        m.register(&once, None, false, FIRST_USE_MS - 1).unwrap();
+        m.fetch(&used_tag, 0, 10, &[], None, FIRST_USE_MS).unwrap();
+        m.prune(7 * DAY);
+        assert_eq!(m.mailbox_count(), 3, "a week for everyone");
+        // Mail left for someone who hasn't been back keeps the mailbox while it is held.
+        m.boxes.get_mut(&waiting_tag).unwrap().secured = false;
+        assert!(matches!(
+            m.put(env(1, &waiting_tag), None, "s", None, 6 * DAY),
+            PutOutcome::Accepted { .. }
+        ));
+        m.prune(8 * DAY);
+        assert_eq!(m.mailbox_count(), 2, "only the unused, empty one went");
+        assert!(m.boxes.contains_key(&used_tag) && m.boxes.contains_key(&waiting_tag));
+        // The one that was used keeps its 30 days.
+        m.prune(30 * DAY);
+        assert!(m.boxes.contains_key(&used_tag));
+        m.prune(31 * DAY);
+        assert_eq!(m.mailbox_count(), 0);
+        // Whoever comes back simply registers again.
+        assert!(m.register(&once, None, false, 31 * DAY).is_ok());
+    }
+
     #[test]
     fn member_registration_outlasts_visitor() {
         let mut m = Mailboxes::new(Limits::default());
@@ -1850,7 +1892,7 @@ mod tests {
         let r = m.register(&bob, None, true, 0).unwrap();
         assert_eq!(
             r.expires_after_ms,
-            30 * DAY,
+            7 * DAY,
             "a visitor registration doesn't shorten a member's"
         );
         assert!(!m.mailbox(&tag).unwrap().visitor);

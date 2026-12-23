@@ -108,7 +108,7 @@ Formats are those of ImCloud (its SPEC §6.23.2, §6.23.8.5, §6.23.17). Hex is 
 | Direction | Frame | Meaning |
 |---|---|---|
 | client → relay | `{"t":"register","cert":"…","sig":"…","passes":["…"],"visitor":false,"pq_key":"…","pq_sig":"…"}` | Register the caller's own mailbox. `pq_key`, `pq_sig` (optional): see above. `passes` (optional): the public halves of the passes it accepts; absent keeps the earlier list. A new mailbox is secured from the start. `visitor`: a visitor on a local assist relay |
-| relay → client | `{"t":"registered","mailbox":"…","root":"…","expires_after_ms":…,"secured":true,"passes":12}` | The tag, and how long the registration lasts without use (30 days; 1 hour for visitors) |
+| relay → client | `{"t":"registered","mailbox":"…","root":"…","expires_after_ms":…,"secured":true,"passes":12}` | The tag, and how long the registration lasts without use (30 days; 7 days while it was never used after its first hour and holds no mail; 1 hour for visitors) |
 | client → relay | `{"t":"put","envelopes":[{…}],"passes":[{"id":"…","pass_pub_hex":"…","sig_hex":"…","slot":"…"}]}` | Leave mail (at most 64 envelopes). Each envelope is a JSON object with at least `id` and `mailbox_tag` (64 hex each); `expires_at_ms`, when set, shortens how long it is kept. Optional `slot` on a listed contact pass (32 lowercase hex chars, derived by the sender as `SHA-256("nokor-slot-v1" ‖ pass_seed ‖ type)[..16]`) enables latest-wins replacement per `(mailbox, pass_pub_hex, slot)`: a newer or equal `hlc_ms` replaces the held envelope (and deletes its disk file), while a strictly older `hlc_ms` is refused as `duplicate`. Anything else is opaque to the relay |
 | relay → client | `{"t":"put_result","items":[{"id":"…","ok":true,"stamp":{…}}]}` | Per envelope: taken (with the `held` stamp) or refused with a `reason`: `full`, `not_registered`, `no_pass`, `rate_limited`, `invalid`, `intro_pending`, `duplicate` (held now, or fetched by its owner within the last 7 days while the relay signs stamps) |
 | client → relay | `{"t":"fetch","mailbox":"…","since_seq":0,"ack":["id",…]}` | Mail after `since_seq` of a mailbox **this session registered**, after deleting the acknowledged ids |
@@ -132,7 +132,7 @@ Rules and limits (defaults):
   when a client handed it in with `rep_submit`, so no new frame is needed. Storage only: the
   per-hour, per-pass and request-inbox limits are the same for everyone. A badge taken back
   takes the larger quota back at the next registration.
-- A registration unused (registered again or fetched) for 30 days is dropped with its mail. On a
+- A registration unused (registered again or fetched) for 30 days is dropped with its mail; one never used after its first hour that holds no mail goes after 7 days (`unused_expiry_days`), and its owner's next registration makes it again. On a
   **local assist** relay (`assist = true`, features include `"assist"`), every registration is a
   visitor's and lasts one hour after its last use.
 - A client that isn't registered can still `put` and ask for `stamps`; only the owner's session

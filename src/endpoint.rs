@@ -559,6 +559,16 @@ pub struct MailboxService {
     penalty: Mutex<veasna_mailbox::status::Penalty>,
     /// `presence_status` mesh answers, 30 s per (mailbox, asker's pass).
     status_cache: Mutex<std::collections::HashMap<String, (i64, veasna_mailbox::status::StatusAnswer)>>,
+    /// When the "nearly full" warning was last logged (ms).
+    full_warned_ms: std::sync::atomic::AtomicI64,
+}
+
+/// From this share of `max_mailboxes` the relay warns: at the limit new people are refused.
+const NEARLY_FULL_PERCENT: usize = 80;
+const FULL_WARN_EVERY_MS: i64 = 3_600_000;
+
+fn nearly_full(mailboxes: usize, max: usize) -> bool {
+    mailboxes.saturating_mul(100) >= max.saturating_mul(NEARLY_FULL_PERCENT)
 }
 
 /// Strikes an hour (refused or over-budget beats, status questions over budget) before a sender
@@ -648,6 +658,7 @@ impl MailboxService {
             beats: Mutex::new(Default::default()),
             penalty: Mutex::new(Default::default()),
             status_cache: Mutex::new(std::collections::HashMap::new()),
+            full_warned_ms: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -1051,8 +1062,25 @@ impl MailboxService {
         (s.mailbox_count(), s.mail_count())
     }
 
+    /// Logs, at most once an hour, that new people will soon be refused a mailbox.
+    fn warn_when_nearly_full(&self, now: i64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = self.lock().totals();
+        if nearly_full(t.mailboxes, t.max_mailboxes)
+            && now - self.full_warned_ms.load(Relaxed) >= FULL_WARN_EVERY_MS
+        {
+            self.full_warned_ms.store(now, Relaxed);
+            tracing::warn!(
+                mailboxes = t.mailboxes,
+                max_mailboxes = t.max_mailboxes,
+                "mailboxes nearly full: at the limit new people get none here"
+            );
+        }
+    }
+
     fn prune_and_save(&self) {
         self.lock().prune(now_ms());
+        self.warn_when_nearly_full(now_ms());
         self.presence().prune(now_ms());
         self.beats().prune(now_ms());
         self.penalty().prune(now_ms());

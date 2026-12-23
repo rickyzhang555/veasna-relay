@@ -56,6 +56,7 @@ http_bind = "[::]:80"
 # state_file = "/var/lib/veasna-relay/mailbox.json"
 # assist = false          # local assist on a shop's/office's LAN: visitors' mailboxes last 1 h
 # max_mailboxes = 20000
+# unused_expiry_days = 7  # a mailbox never used after its first hour goes after this; used ones after 30 days
 # max_total_mib = 512     # all mail; envelopes are on disk (mail_dir), only their index in memory
 # mail_dir = "/var/lib/veasna-relay/mail"   # default: "mail" next to state_file
 # max_mib_per_mailbox = 32

@@ -600,6 +600,10 @@ pub struct MailboxSection {
     /// Most registered mailboxes.
     #[serde(default = "default_max_mailboxes")]
     pub max_mailboxes: usize,
+    /// Days a mailbox that was never used after its first hour (and holds no mail) is kept. One
+    /// that was used stays 30 days after its last use.
+    #[serde(default = "default_unused_days")]
+    pub unused_expiry_days: u32,
     /// All mail held, in MiB (on disk: envelopes live in `mail_dir`, only their index in memory).
     #[serde(default = "default_mailbox_total_mib")]
     pub max_total_mib: usize,
@@ -635,6 +639,7 @@ impl Default for MailboxSection {
             state_file: default_mailbox_state(),
             assist: false,
             max_mailboxes: default_max_mailboxes(),
+            unused_expiry_days: default_unused_days(),
             max_total_mib: default_mailbox_total_mib(),
             mail_dir: None,
             max_mib_per_mailbox: default_box_mib(),
@@ -652,6 +657,7 @@ impl MailboxSection {
     pub fn limits(&self) -> veasna_mailbox::Limits {
         veasna_mailbox::Limits {
             max_mailboxes: self.max_mailboxes.max(1),
+            unused_expiry_ms: i64::from(self.unused_expiry_days.clamp(1, 30)) * 86_400_000,
             max_total_bytes: self.max_total_mib.max(1).saturating_mul(1024 * 1024),
             mail_ttl_ms: i64::from(self.mail_ttl_days.clamp(1, 30)) * 86_400_000,
             badge_max_bytes_per_mailbox: self.badge_max_mib.clamp(32, 1024).saturating_mul(1024 * 1024),
@@ -688,6 +694,10 @@ fn default_box_mail() -> usize {
 
 fn default_mailbox_state() -> PathBuf {
     PathBuf::from("/var/lib/veasna-relay/mailbox.json")
+}
+
+fn default_unused_days() -> u32 {
+    7
 }
 
 fn default_max_mailboxes() -> usize {
