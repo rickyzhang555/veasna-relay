@@ -491,6 +491,35 @@ IP and per endpoint, 5 opens and 10 joins per 10 minutes; 120 joins a minute in 
 kept in memory only. The client IP is the one the relay saw when the client connected (from
 `X-Forwarded-For` behind the built-in front or a trusted proxy).
 
+## Ephemeral shake matching (`shake`)
+
+Offered with `[endpoint.shake] enabled = true` (off by default). Implements `veasna-core`
+`PROTOCOL.md` §9.9: two devices shaking within ±10 s in the same exact 5-character lowercase
+geohash `area` (~5 km × 5 km) discover each other over temporary iroh endpoint keys without
+revealing their permanent account identity or endpoint.
+
+Requires a session with a `challenge` (protocol version 2 or newer). When `[endpoint.shake]` is
+enabled without `[endpoint.mailbox]`, the relay answers `v: 2` with a `challenge` and lists
+`shake` in `features`. When disabled, `shake` is omitted from `features` and `shake` /
+`shake_wait` frames receive `unknown`.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → relay | `{"t":"shake","v":1,"at_ms":…,"session_pub":"…","name":"…","emoji":"…","area":"w281z","sig":"…"}` | Register a shake from the connection's temporary endpoint key. `sig` is Ed25519 over `"veasna-shake-v1\0" ‖ challenge(32) ‖ session_pub(32) ‖ at_ms(i64 BE) ‖ area_len(1) ‖ area`. |
+| client → relay | `{"t":"shake_wait","wait_ms":10000}` | Wait up to 10 s (minimum 100 ms) for a new match. At most one wait per accepted `shake` and one active wait per connection. |
+| relay → client | `{"t":"shake_matches","at_ms":…,"ttl_ms":15000,"peers":[{"session_pub":"…","endpoint":"…","name":"…","emoji":"…","delta_ms":…}]}` | Immediate answer to `shake` (`peers: []` if nobody yet), and answer to `shake_wait` on match, timeout, or expiry. |
+
+Rules and limits: entries stay in memory only for 15 s (never logged or written to disk); exact
+5-char lowercase geohash `area` required; `±5 s` clock skew; `name` ≤ 40 chars and `emoji` ≤ 16
+chars with control and bidi characters stripped; at most 20 matches per response; 2 requests / 10 s
+per connection (`sess:<id>`); 20 requests / 10 s per IP (IPv6 grouped by `/64`); at most 16 entries
+per IP, 256 per area, and 4,096 total (evicting the oldest entry from the heaviest IP). Each match
+is delivered at most once per side. A `session_pub` held by another live endpoint is refused with
+`conflict`.
+
+Errors: `bad_request`, `bad_sig`, `conflict`, `rate_limited`, `no_shake`, `already_waited`,
+`already_waiting`, `invalid`, `unknown`.
+
 ## Relay admin (`admin`)
 
 Whoever runs a relay can link their own messenger app to it as an **admin**, to see the relay's

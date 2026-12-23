@@ -111,10 +111,10 @@ pub fn features(mailbox: bool, assist: bool, rendezvous: bool) -> Vec<String> {
 }
 
 /// The newest version a relay with these features answers.
-fn top_version(mailbox: bool, rendezvous: bool) -> u32 {
+fn top_version(mailbox: bool, rendezvous: bool, shake: bool) -> u32 {
     if rendezvous {
         RENDEZVOUS_VERSION
-    } else if mailbox {
+    } else if mailbox || shake {
         proto::MAILBOX_VERSION
     } else {
         1
@@ -125,7 +125,7 @@ fn top_version(mailbox: bool, rendezvous: bool) -> u32 {
 pub fn caps_json(endpoint_id_hex: &str, relay_url: &str, features: &[String]) -> Vec<u8> {
     let has = |n: &str| features.iter().any(|f| f == n);
     serde_json::to_vec(&serde_json::json!({
-        "v": top_version(has("mailbox"), has("rendezvous")),
+        "v": top_version(has("mailbox"), has("rendezvous"), has("shake")),
         "features": features,
         "endpoint_id": endpoint_id_hex,
         "alpn": String::from_utf8_lossy(ALPN),
@@ -200,6 +200,8 @@ pub struct EndpointHandle {
     pub mailbox: Option<Arc<MailboxService>>,
     /// Rendezvous slots, when `[endpoint.rendezvous] enabled`.
     pub rendezvous: Option<Arc<Rendezvous>>,
+    /// Ephemeral cross-network shake matching, when `[endpoint.shake] enabled`.
+    pub shake: Option<Arc<crate::shake::ShakeHub>>,
     /// The reputation ledger, when `[endpoint.reputation] enabled`.
     pub reputation: Option<Arc<RepService>>,
     /// Relay admin, when `[endpoint.admin] enabled` (the default).
@@ -235,6 +237,9 @@ impl EndpointHandle {
         }
         if self.stickers.is_some() {
             f.push("stickers".into());
+        }
+        if self.shake.is_some() {
+            f.push("shake".into());
         }
         f
     }
@@ -372,6 +377,7 @@ pub async fn spawn(
         .rendezvous
         .enabled
         .then(|| Arc::new(Rendezvous::new(&cfg.rendezvous)));
+    let shake = cfg.shake.enabled.then(|| Arc::new(crate::shake::ShakeHub::new()));
     let reputation = (mailbox.is_some() && cfg.reputation.enabled)
         .then(|| Arc::new(RepService::open(&cfg.reputation, &key)));
     // One client endpoint for every call to a peer relay (presence mesh and reputation sync).
@@ -441,6 +447,7 @@ pub async fn spawn(
     let ad = admin.clone();
     let mb = mailbox.clone();
     let rdv = rendezvous.clone();
+    let shk = shake.clone();
     let rp = reputation.clone();
     // Sticker packs ride on the mailbox: the publisher proves who they are by registering.
     let stickers = if mailbox.is_some() { stickers } else { None };
@@ -455,6 +462,7 @@ pub async fn spawn(
             let sessions = sessions.clone();
             let mb = mb.clone();
             let rdv = rdv.clone();
+            let shk = shk.clone();
             let rp = rp.clone();
             let st = st.clone();
             let ad = ad.clone();
@@ -474,6 +482,7 @@ pub async fn spawn(
                     id,
                     mailbox: mb.as_deref(),
                     rendezvous: rdv.as_deref(),
+                    shake: shk.as_deref(),
                     reputation: rp.as_deref(),
                     stickers: st.as_deref(),
                     admin: ad.as_deref(),
@@ -505,6 +514,7 @@ pub async fn spawn(
         endpoint_id = %hex(endpoint.id().as_bytes()),
         mailbox = mailbox.is_some(),
         rendezvous = rendezvous.is_some(),
+        shake = shake.is_some(),
         reputation = reputation.is_some(),
         stickers = stickers.is_some(),
         "ImCloud relay endpoint on (imcloud/relay/1)"
@@ -514,6 +524,7 @@ pub async fn spawn(
         public_url: cfg.public_url.clone().unwrap_or_default(),
         mailbox,
         rendezvous,
+        shake,
         reputation,
         admin,
         stickers,
@@ -1450,6 +1461,7 @@ struct SessionCtx<'a> {
     id: u64,
     mailbox: Option<&'a MailboxService>,
     rendezvous: Option<&'a Rendezvous>,
+    shake: Option<&'a crate::shake::ShakeHub>,
     reputation: Option<&'a RepService>,
     stickers: Option<&'a crate::stickers::StickerService>,
     admin: Option<&'a crate::admin::AdminService>,
@@ -1505,6 +1517,52 @@ async fn rendezvous_frame(
     match out {
         Ok(f) => serde_json::to_value(f).unwrap_or_default(),
         Err(e) => err(e.0, e.1),
+    }
+}
+
+/// Formats a [`crate::shake::ShakeMatches`] response as the `shake_matches` wire frame.
+fn shake_matches_json(m: crate::shake::ShakeMatches) -> serde_json::Value {
+    let mut val = serde_json::to_value(m).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("t".into(), serde_json::Value::String("shake_matches".into()));
+    }
+    val
+}
+
+/// Answers one `shake` or `shake_wait` frame (PROTOCOL §9.9).
+async fn shake_frame(
+    hub: &crate::shake::ShakeHub,
+    ctx: &SessionCtx<'_>,
+    sender: &str,
+    challenge: &[u8; 32],
+    v: &serde_json::Value,
+) -> serde_json::Value {
+    let conn_key = format!("sess:{}", ctx.id);
+    match v.get("t").and_then(|t| t.as_str()) {
+        Some("shake") => {
+            let Ok(req) = serde_json::from_value::<crate::shake::ShakeRequest>(v.clone()) else {
+                return err("invalid", "bad shake frame");
+            };
+            let ip_key = ctx
+                .client_ip
+                .map(crate::shake::ip_rate_key)
+                .unwrap_or_else(|| "unknown".into());
+            match hub.shake(sender, challenge, &conn_key, &ip_key, req, now_ms()) {
+                Ok(m) => shake_matches_json(m),
+                Err(e) => err(e.0, e.1),
+            }
+        }
+        Some("shake_wait") => {
+            let wait_ms = v
+                .get("wait_ms")
+                .and_then(|w| w.as_u64())
+                .unwrap_or(crate::shake::SHAKE_WINDOW_MS as u64);
+            match hub.shake_wait(sender, &conn_key, wait_ms, now_ms).await {
+                Ok(m) => shake_matches_json(m),
+                Err(e) => err(e.0, e.1),
+            }
+        }
+        _ => err("unknown", "unknown frame"),
     }
 }
 
@@ -1570,7 +1628,8 @@ async fn serve_session(
         let reply: serde_json::Value = match serde_json::from_value::<Frame>(v.clone()) {
             Ok(Frame::Hello { v: asked, trace }) => {
                 traced = trace;
-                let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some()).min(VERSION);
+                let top = top_version(mailbox.is_some(), ctx.rendezvous.is_some(), ctx.shake.is_some())
+                    .min(VERSION);
                 version = asked.clamp(1, top);
                 let mut f = features(
                     mailbox.is_some() && version >= proto::MAILBOX_VERSION,
@@ -1585,6 +1644,9 @@ async fn serve_session(
                 }
                 if ctx.stickers.is_some() && version >= proto::MAILBOX_VERSION {
                     f.push("stickers".into());
+                }
+                if ctx.shake.is_some() && version >= proto::MAILBOX_VERSION {
+                    f.push("shake".into());
                 }
                 serde_json::to_value(Frame::Welcome {
                     v: version,
@@ -1620,6 +1682,20 @@ async fn serve_session(
                 ctx.stickers
                     .unwrap_or_else(|| unreachable!())
                     .handle(f, &sticker_roots)
+            }
+            Err(_)
+                if ctx.shake.is_some()
+                    && version >= proto::MAILBOX_VERSION
+                    && matches!(v.get("t").and_then(|t| t.as_str()), Some("shake" | "shake_wait")) =>
+            {
+                shake_frame(
+                    ctx.shake.unwrap_or_else(|| unreachable!()),
+                    ctx,
+                    &sender,
+                    &challenge,
+                    &v,
+                )
+                .await
             }
             Err(_)
                 if ctx.rendezvous.is_some()

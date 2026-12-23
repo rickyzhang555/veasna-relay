@@ -16,6 +16,7 @@ pub mod reload;
 pub mod rendezvous;
 pub mod reputation;
 pub mod server;
+pub mod shake;
 pub mod stats;
 pub mod stickers;
 pub mod trace;
