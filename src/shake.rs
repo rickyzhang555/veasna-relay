@@ -31,6 +31,8 @@ pub const MAX_EMOJI: usize = 16;
 pub const AREA_LEN: usize = 5;
 /// Hard cap on total live entries kept in memory.
 pub const MAX_ENTRIES: usize = 4096;
+/// Hard cap on live entries per 5-char geohash area.
+pub const MAX_ENTRIES_PER_AREA: usize = 256;
 /// Hard cap on live entries per client IP key.
 pub const MAX_ENTRIES_PER_IP: usize = 16;
 /// Rate limit window (ms).
@@ -270,7 +272,22 @@ fn remove_entry(inner: &mut Inner, ep_key: &str) -> Option<Entry> {
     Some(removed)
 }
 
-/// Removes expired entries and keeps `pub_to_ep` and `area_entries` in sync.
+/// Groups IPv6 addresses by `/64` so one user with many addresses shares one IP rate bucket.
+pub fn ip_rate_key(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.to_string()
+            } else {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        }
+    }
+}
+
+/// Removes expired entries and keeps `pub_to_ep`, `area_entries`, and `area_notifies` in sync.
 fn prune_inner(inner: &mut Inner, server_ms: i64) {
     let expired: Vec<String> = inner
         .entries
@@ -279,6 +296,36 @@ fn prune_inner(inner: &mut Inner, server_ms: i64) {
         .map(|(ep, _)| ep.clone())
         .collect();
     for ep in expired {
+        remove_entry(inner, &ep);
+    }
+    inner.area_notifies.retain(|_, n| Arc::strong_count(n) > 1);
+}
+
+/// Evicts the oldest entry from the IP holding the most live entries in `area`.
+fn evict_heaviest_ip_in_area(inner: &mut Inner, area: &str) {
+    let Some(area_eps) = inner.area_entries.get(area) else {
+        return;
+    };
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for ep in area_eps {
+        if let Some(e) = inner.entries.get(ep) {
+            *counts.entry(e.ip_key.as_str()).or_default() += 1;
+        }
+    }
+    let Some(heaviest_ip) = counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(ip, _)| ip.to_owned())
+    else {
+        return;
+    };
+    if let Some(ep) = area_eps
+        .iter()
+        .filter_map(|ep| inner.entries.get(ep).map(|e| (ep, e.at_ms, e.ip_key.as_str())))
+        .filter(|(_, _, ip)| *ip == heaviest_ip)
+        .min_by_key(|(_, at_ms, _)| *at_ms)
+        .map(|(ep, _, _)| ep.clone())
+    {
         remove_entry(inner, &ep);
     }
 }
@@ -401,6 +448,13 @@ impl ShakeHub {
                         .map(|(k, _)| k.clone())
                 {
                     remove_entry(&mut inner, &old_ep);
+                }
+                while inner
+                    .area_entries
+                    .get(&req.area)
+                    .is_some_and(|s| s.len() >= MAX_ENTRIES_PER_AREA)
+                {
+                    evict_heaviest_ip_in_area(&mut inner, &req.area);
                 }
                 while inner.entries.len() >= MAX_ENTRIES {
                     evict_heaviest_ip(&mut inner);
@@ -871,5 +925,62 @@ mod tests {
                 .0,
             "already_waited"
         );
+    }
+
+    #[test]
+    fn area_is_capped_and_evicts_heaviest_ip_and_groups_ipv6() {
+        let hub = ShakeHub::new();
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+
+        // Fill one area beyond MAX_ENTRIES_PER_AREA using many distinct IPs (1 entry each),
+        // plus one IP with 2 entries so it is picked as the heaviest in that area.
+        for i in 0..(MAX_ENTRIES_PER_AREA + 20) {
+            let mut sk_bytes = [0u8; 32];
+            sk_bytes[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            let sk = SigningKey::from_bytes(&sk_bytes);
+            let mut pk = [0u8; 32];
+            pk[..4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            let ep_hex = hex(&sk.verifying_key().to_bytes());
+            let msg = ownership_message(&ch, &pk, t + i as i64, "w281z").expect("msg");
+            let req = ShakeRequest {
+                v: 1,
+                at_ms: t + i as i64,
+                session_pub: hex(&pk),
+                name: "U".into(),
+                emoji: "👋".into(),
+                area: "w281z".into(),
+                sig: hex(&sk.sign(&msg).to_bytes()),
+            };
+            let ip = if i < 2 {
+                "heavy-ip".to_string()
+            } else {
+                format!("ip-{i}")
+            };
+            hub.shake(&ep_hex, &ch, &format!("c-{i}"), &ip, req, t + i as i64)
+                .expect("shake");
+        }
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert_eq!(
+                inner.area_entries.get("w281z").map(HashSet::len),
+                Some(MAX_ENTRIES_PER_AREA)
+            );
+            assert_eq!(inner.entries.len(), MAX_ENTRIES_PER_AREA);
+            assert_eq!(
+                inner.entries.values().filter(|e| e.ip_key == "heavy-ip").count(),
+                1
+            );
+        }
+
+        // IPv6 addresses in the same /64 share one rate key.
+        let a: std::net::IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:abcd:1::ffff".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        assert_eq!(ip_rate_key(a), ip_rate_key(b));
+        assert_ne!(ip_rate_key(a), ip_rate_key(c));
+        let v4: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let v4_mapped: std::net::IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(ip_rate_key(v4), ip_rate_key(v4_mapped));
     }
 }

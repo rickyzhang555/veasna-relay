@@ -250,6 +250,9 @@ pub struct EndpointSection {
     /// `[endpoint.rendezvous]`: short-lived meeting slots for pairing codes (protocol version 3).
     #[serde(default)]
     pub rendezvous: RendezvousSection,
+    /// `[endpoint.shake]`: ephemeral cross-network shake matching (PROTOCOL §9.9). Off by default.
+    #[serde(default)]
+    pub shake: ShakeSection,
     /// `[endpoint.reputation]`: the reputation ledger, score stamps, `@@usernames` and the
     /// member directory (veasna-core PROTOCOL.md §2.7). Needs the mailbox.
     #[serde(default)]
@@ -270,6 +273,15 @@ pub struct EndpointSection {
     /// default.
     #[serde(default)]
     pub trace: TraceSection,
+}
+
+/// `[endpoint.shake]` — ephemeral cross-network shake matching (PROTOCOL §9.9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShakeSection {
+    /// Enable ephemeral shake matching (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `[endpoint.trace]` — what this relay did with each envelope (see `trace.rs`): ids and times in
@@ -730,6 +742,7 @@ impl Default for EndpointSection {
             idle_timeout_secs: default_idle_secs(),
             mailbox: MailboxSection::default(),
             rendezvous: RendezvousSection::default(),
+            shake: ShakeSection::default(),
             reputation: ReputationSection::default(),
             presence: PresenceSection::default(),
             admin: AdminSection::default(),
