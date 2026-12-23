@@ -1,35 +1,30 @@
-//! Ephemeral cross-network shake matching (PROTOCOL §9.9 draft, feature `shake`).
+//! Ephemeral cross-network shake matching (PROTOCOL §9.9, feature `shake`).
 //!
-//! Clients that shake at roughly the same time submit a short-lived ephemeral X25519
-//! `session_pub`, display name, emoji, endpoint hint, and optional coarse `area` token.
-//! Entries live **in memory only** for [`SHAKE_TTL_MS`] (15 s), are never logged, and are never
-//! written to disk. Responses never echo a peer's `area` token or IP address.
+//! Clients submit a shake request over a connection made with a **temporary iroh endpoint key**
+//! (never the device's normal endpoint). The relay verifies an Ed25519 ownership signature binding
+//! the relay session `challenge`, ephemeral `session_pub`, `at_ms`, and exact 5-character lowercase
+//! geohash `area`. Entries live **in memory only** for [`SHAKE_TTL_MS`] (15 s), are never logged,
+//! and are never written to disk.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 /// How long shake entries stay in memory (ms).
 pub const SHAKE_TTL_MS: u64 = 15_000;
 /// Two shakes within ±this many milliseconds match.
 pub const SHAKE_WINDOW_MS: i64 = 10_000;
-/// Time bucket width (ms).
-pub const SHAKE_BUCKET_MS: i64 = 5_000;
 /// Maximum allowed clock skew between client `at_ms` and server time (ms).
 pub const SHAKE_MAX_SKEW_MS: i64 = 5_000;
-/// Number of neighbouring buckets checked on each side of `bucket`.
-/// With 5 s buckets and a ±10 s match window, checking ±2 covers the full range.
-const BUCKET_SPAN: i64 = 2;
 /// Maximum peers returned in one `shake_matches` response.
 pub const SHAKE_MAX_PEERS: usize = 20;
-/// Field length caps matching `veasna-proto`.
+/// Display field character limits.
 pub const MAX_NAME: usize = 40;
 pub const MAX_EMOJI: usize = 16;
-/// Coarse location token cap (5-char geohash ≈ 5 km × 5 km).
-pub const MAX_AREA: usize = 5;
-/// Maximum length of an `endpoint` hint string.
-pub const MAX_ENDPOINT_LEN: usize = 512;
+/// Required exact length of the lowercase geohash `area` token (~5 km × 5 km).
+pub const AREA_LEN: usize = 5;
 /// Hard cap on total live entries kept in memory.
 pub const MAX_ENTRIES: usize = 4096;
 /// Hard cap on live entries per client IP key.
@@ -43,29 +38,32 @@ pub const IP_RATE_MAX: u32 = 20;
 /// Hard cap on tracked rate-limit keys.
 const MAX_RATE_KEYS: usize = 4096;
 
+const GEOHASH_ALPHABET: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+const OWNERSHIP_DOMAIN: &[u8] = b"veasna-shake-v1\0";
+
 /// Why a shake request was refused (wire error code and plain message).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub &'static str, pub &'static str);
 
 const RATE_LIMITED: Refused = Refused("rate_limited", "too many shake requests; wait a few seconds");
-const BUSY: Refused = Refused("busy", "too many active shakes right now; try again shortly");
+const CONFLICT: Refused = Refused("conflict", "session key already in use by another endpoint");
 
-/// Client → relay shake request (PROTOCOL §9.9 draft).
+/// Client → relay shake request (PROTOCOL §9.9).
+///
+/// The temporary endpoint identity comes from the iroh TLS handshake, so there is no `endpoint`
+/// field here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShakeRequest {
     pub v: u8,
     pub at_ms: i64,
     pub session_pub: String,
-    pub endpoint: String,
     pub name: String,
     pub emoji: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub area: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonce: Option<String>,
+    pub area: String,
+    pub sig: String,
 }
 
-/// One matched ephemeral peer returned to the requester.
+/// One matched same-area peer returned to the requester (PROTOCOL §9.9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShakePeer {
     pub session_pub: String,
@@ -73,11 +71,9 @@ pub struct ShakePeer {
     pub name: String,
     pub emoji: String,
     pub delta_ms: i64,
-    #[serde(default)]
-    pub same_area: bool,
 }
 
-/// Relay → client shake response (PROTOCOL §9.9 draft).
+/// Relay → client shake response (PROTOCOL §9.9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShakeMatches {
     pub at_ms: i64,
@@ -85,14 +81,9 @@ pub struct ShakeMatches {
     pub peers: Vec<ShakePeer>,
 }
 
-/// Time bucket index for a shake timestamp.
-pub fn shake_bucket(at_ms: i64) -> i64 {
-    at_ms.div_euclid(SHAKE_BUCKET_MS)
-}
-
-/// True when `area` is a valid coarse location token (1..=5 ASCII alphanumeric chars).
+/// True when `area` is **exactly** 5 lowercase geohash characters.
 pub fn valid_area(area: &str) -> bool {
-    !area.is_empty() && area.len() <= MAX_AREA && area.bytes().all(|b| b.is_ascii_alphanumeric())
+    area.len() == AREA_LEN && area.bytes().all(|b| GEOHASH_ALPHABET.contains(&b))
 }
 
 /// Strips control characters and Unicode bidi formatting/override characters.
@@ -110,40 +101,88 @@ pub fn clean_display(text: &str, max_chars: usize) -> String {
         .collect()
 }
 
-fn validate(req: &ShakeRequest, server_ms: i64) -> Result<(), Refused> {
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let b = s.as_bytes();
+    if b.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Canonical bytes signed by the temporary iroh endpoint key (PROTOCOL §9.9).
+pub fn ownership_message(
+    challenge: &[u8; 32],
+    session_pub: &[u8; 32],
+    at_ms: i64,
+    area: &str,
+) -> Option<Vec<u8>> {
+    if !valid_area(area) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(OWNERSHIP_DOMAIN.len() + 32 + 32 + 8 + 1 + area.len());
+    out.extend_from_slice(OWNERSHIP_DOMAIN);
+    out.extend_from_slice(challenge);
+    out.extend_from_slice(session_pub);
+    out.extend_from_slice(&at_ms.to_be_bytes());
+    out.push(area.len() as u8);
+    out.extend_from_slice(area.as_bytes());
+    Some(out)
+}
+
+fn verify_req(
+    endpoint_hex: &str,
+    challenge: &[u8; 32],
+    req: &ShakeRequest,
+    server_ms: i64,
+) -> Result<([u8; 32], String), Refused> {
     if req.v != 1 {
         return Err(Refused("bad_request", "unsupported shake version"));
     }
     if req.at_ms <= 0 || req.at_ms.abs_diff(server_ms) > SHAKE_MAX_SKEW_MS as u64 {
         return Err(Refused("bad_request", "shake timestamp out of range"));
     }
-    let pk_ok = req.session_pub.len() == 64 && req.session_pub.bytes().all(|b| b.is_ascii_hexdigit());
-    if !pk_ok {
-        return Err(Refused("bad_request", "invalid session_pub"));
-    }
-    let ep_len = req.endpoint.trim().len();
-    if ep_len == 0 || ep_len > MAX_ENDPOINT_LEN {
-        return Err(Refused("bad_request", "invalid endpoint"));
+    if !valid_area(&req.area) {
+        return Err(Refused("bad_request", "area must be 5 lowercase geohash chars"));
     }
     if req.name.chars().count() > MAX_NAME || req.emoji.chars().count() > MAX_EMOJI {
         return Err(Refused("bad_request", "profile field too long"));
     }
-    if let Some(area) = &req.area
-        && !valid_area(area)
-    {
-        return Err(Refused("bad_request", "invalid area token"));
-    }
-    Ok(())
+    let session_pub =
+        decode_hex::<32>(&req.session_pub).ok_or(Refused("bad_request", "invalid session_pub"))?;
+    let sig_bytes = decode_hex::<64>(&req.sig).ok_or(Refused("bad_request", "invalid sig"))?;
+    let ep_bytes = decode_hex::<32>(endpoint_hex).ok_or(Refused("bad_request", "invalid endpoint"))?;
+    let vk = VerifyingKey::from_bytes(&ep_bytes).map_err(|_| Refused("bad_request", "invalid endpoint"))?;
+    let msg = ownership_message(challenge, &session_pub, req.at_ms, &req.area)
+        .ok_or(Refused("bad_request", "invalid area"))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify(&msg, &sig)
+        .map_err(|_| Refused("bad_sig", "ownership signature failed"))?;
+    Ok((session_pub, endpoint_hex.to_ascii_lowercase()))
 }
 
 #[derive(Debug, Clone)]
 struct Entry {
     session_pub: String,
-    ip_key: String,
     endpoint: String,
+    ip_key: String,
     name: String,
     emoji: String,
-    area: Option<String>,
+    area: String,
     at_ms: i64,
     expires_ms: i64,
 }
@@ -170,16 +209,16 @@ impl RateWindow {
 
 #[derive(Debug, Default)]
 struct Inner {
-    buckets: HashMap<i64, Vec<Entry>>,
-    conn_rates: HashMap<String, RateWindow>,
+    /// One live entry per temporary endpoint (lowercase 64-char hex).
+    entries: HashMap<String, Entry>,
+    /// Reverse index enforcing unique `session_pub` across endpoints.
+    pub_to_ep: HashMap<String, String>,
     ip_rates: HashMap<String, RateWindow>,
+    conn_rates: HashMap<String, RateWindow>,
 }
 
-/// Returns true if `(same_area, abs_delta)` ranks strictly better than the other.
-fn better(a_same: bool, a_abs: u64, b_same: bool, b_abs: u64) -> bool {
-    (a_same, std::cmp::Reverse(a_abs)) > (b_same, std::cmp::Reverse(b_abs))
-}
-
+/// Checks a rate limit map, evicting expired keys (and oldest if still full) so one IP cannot
+/// lock out newcomers.
 fn check_rate(
     map: &mut HashMap<String, RateWindow>,
     key: &str,
@@ -188,8 +227,10 @@ fn check_rate(
 ) -> Result<(), Refused> {
     if !map.contains_key(key) && map.len() >= MAX_RATE_KEYS {
         map.retain(|_, w| server_ms.saturating_sub(w.start_ms) < RATE_WINDOW_MS);
-        if map.len() >= MAX_RATE_KEYS {
-            return Err(RATE_LIMITED);
+        if map.len() >= MAX_RATE_KEYS
+            && let Some(oldest_k) = map.iter().min_by_key(|(_, w)| w.start_ms).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_k);
         }
     }
     let w = map.entry(key.to_owned()).or_insert(RateWindow {
@@ -202,7 +243,44 @@ fn check_rate(
     Ok(())
 }
 
-/// In-memory ephemeral shake-bucket matcher.
+/// Removes expired entries and keeps `pub_to_ep` in sync.
+fn prune_inner(inner: &mut Inner, server_ms: i64) {
+    inner.entries.retain(|_, e| {
+        let keep = e.expires_ms > server_ms;
+        if !keep {
+            inner.pub_to_ep.remove(&e.session_pub);
+        }
+        keep
+    });
+}
+
+/// Evicts the oldest entry from the IP holding the most live entries so a single address cannot
+/// fill the hub and block everyone else.
+fn evict_heaviest_ip(inner: &mut Inner) {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for e in inner.entries.values() {
+        *counts.entry(e.ip_key.as_str()).or_default() += 1;
+    }
+    let Some(heaviest_ip) = counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(ip, _)| ip.to_owned())
+    else {
+        return;
+    };
+    if let Some(ep) = inner
+        .entries
+        .iter()
+        .filter(|(_, e)| e.ip_key == heaviest_ip)
+        .min_by_key(|(_, e)| e.at_ms)
+        .map(|(k, _)| k.clone())
+        && let Some(removed) = inner.entries.remove(&ep)
+    {
+        inner.pub_to_ep.remove(&removed.session_pub);
+    }
+}
+
+/// In-memory ephemeral shake matcher implementing PROTOCOL §9.9.
 #[derive(Debug, Default)]
 pub struct ShakeHub {
     inner: Mutex<Inner>,
@@ -213,111 +291,115 @@ impl ShakeHub {
         Self::default()
     }
 
-    /// Removes expired entries and empty buckets.
+    /// Removes expired entries.
     pub fn prune(&self, server_ms: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         prune_inner(&mut inner, server_ms);
     }
 
-    /// Convenience wrapper when callers identify a client by a single key (used as both
-    /// connection and IP key).
-    pub fn shake(
-        &self,
-        client_key: &str,
-        req: ShakeRequest,
-        server_ms: i64,
-    ) -> Result<ShakeMatches, Refused> {
-        self.shake_scoped(client_key, client_key, req, server_ms)
+    /// Current live entry count (for tests / metrics).
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).entries.len()
     }
 
-    /// Records a shake request with separate per-connection and per-IP rate keys, and returns
-    /// matching peers within ±[`SHAKE_WINDOW_MS`].
-    pub fn shake_scoped(
+    /// True when no live entries are stored.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Validates, rate-limits, records a shake entry for `endpoint_hex` (from TLS), and returns
+    /// up to [`SHAKE_MAX_PEERS`] exact same-area peers within ±[`SHAKE_WINDOW_MS`].
+    pub fn shake(
         &self,
+        endpoint_hex: &str,
+        challenge: &[u8; 32],
         conn_key: &str,
         ip_key: &str,
         req: ShakeRequest,
         server_ms: i64,
     ) -> Result<ShakeMatches, Refused> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        check_rate(&mut inner.conn_rates, conn_key, server_ms, CONN_RATE_MAX)?;
+        // Check IP limit FIRST so a flooding IP never allocates slots in `conn_rates`.
         check_rate(&mut inner.ip_rates, ip_key, server_ms, IP_RATE_MAX)?;
-        validate(&req, server_ms)?;
+        check_rate(&mut inner.conn_rates, conn_key, server_ms, CONN_RATE_MAX)?;
+
+        let (_, ep_key) = verify_req(endpoint_hex, challenge, &req, server_ms)?;
+        let my_pub = req.session_pub.to_ascii_lowercase();
         prune_inner(&mut inner, server_ms);
 
-        let my_pub = req.session_pub.to_ascii_lowercase();
-        let my_area = req.area.as_deref().map(str::to_ascii_lowercase);
-        let bucket = shake_bucket(req.at_ms);
+        // Refuse session_pub hijacking: another live endpoint already holds this session_pub.
+        if let Some(holder) = inner.pub_to_ep.get(&my_pub)
+            && holder != &ep_key
+        {
+            return Err(CONFLICT);
+        }
 
-        // Replace any prior entry with the same session_pub across the full ±BUCKET_SPAN range.
-        for b in (bucket - BUCKET_SPAN)..=(bucket + BUCKET_SPAN) {
-            if let Some(list) = inner.buckets.get_mut(&b) {
-                list.retain(|e| e.session_pub != my_pub);
+        // Enforce per-IP cap by evicting this IP's oldest entry only when adding a brand-new endpoint.
+        let replacing = inner.entries.contains_key(&ep_key);
+        if !replacing {
+            let per_ip = inner.entries.values().filter(|e| e.ip_key == ip_key).count();
+            if per_ip >= MAX_ENTRIES_PER_IP
+                && let Some(old_ep) = inner
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.ip_key == ip_key)
+                    .min_by_key(|(_, e)| e.at_ms)
+                    .map(|(k, _)| k.clone())
+                && let Some(removed) = inner.entries.remove(&old_ep)
+            {
+                inner.pub_to_ep.remove(&removed.session_pub);
             }
-        }
-
-        // Enforce total and per-IP live entry caps before inserting.
-        let mut total = 0usize;
-        let mut per_ip = 0usize;
-        for list in inner.buckets.values() {
-            total += list.len();
-            per_ip += list.iter().filter(|e| e.ip_key == ip_key).count();
-        }
-        if total >= MAX_ENTRIES || per_ip >= MAX_ENTRIES_PER_IP {
-            return Err(BUSY);
+            while inner.entries.len() >= MAX_ENTRIES {
+                evict_heaviest_ip(&mut inner);
+            }
+        } else if let Some(prev) = inner.entries.remove(&ep_key) {
+            inner.pub_to_ep.remove(&prev.session_pub);
         }
 
         let entry = Entry {
             session_pub: my_pub.clone(),
+            endpoint: ep_key.clone(),
             ip_key: ip_key.to_owned(),
-            endpoint: req.endpoint.trim().to_owned(),
             name: clean_display(&req.name, MAX_NAME),
             emoji: clean_display(&req.emoji, MAX_EMOJI),
-            area: my_area.clone(),
+            area: req.area.clone(),
             at_ms: req.at_ms,
             expires_ms: server_ms.saturating_add(SHAKE_TTL_MS as i64),
         };
-        inner.buckets.entry(bucket).or_default().push(entry);
+        inner.pub_to_ep.insert(my_pub.clone(), ep_key.clone());
+        inner.entries.insert(ep_key, entry);
 
-        // Keep only the top SHAKE_MAX_PEERS matches while scanning so memory stays bounded.
+        // Keep only the closest SHAKE_MAX_PEERS exact same-area matches while scanning.
         let mut best: Vec<ShakePeer> = Vec::with_capacity(SHAKE_MAX_PEERS);
-        for b in (bucket - BUCKET_SPAN)..=(bucket + BUCKET_SPAN) {
-            let Some(list) = inner.buckets.get(&b) else {
+        for e in inner.entries.values() {
+            if e.session_pub == my_pub || e.area != req.area || e.expires_ms <= server_ms {
                 continue;
-            };
-            for e in list {
-                if e.session_pub == my_pub || e.expires_ms <= server_ms {
-                    continue;
-                }
-                let delta_ms = e.at_ms.saturating_sub(req.at_ms);
-                let abs_delta = delta_ms.unsigned_abs();
-                if abs_delta > SHAKE_WINDOW_MS as u64 {
-                    continue;
-                }
-                let same_area = my_area.is_some() && e.area == my_area;
-                if best.len() == SHAKE_MAX_PEERS {
-                    let last = &best[SHAKE_MAX_PEERS - 1];
-                    if !better(same_area, abs_delta, last.same_area, last.delta_ms.unsigned_abs()) {
-                        continue;
-                    }
-                    best.pop();
-                }
-                let pos = best
-                    .iter()
-                    .position(|p| better(same_area, abs_delta, p.same_area, p.delta_ms.unsigned_abs()))
-                    .unwrap_or(best.len());
-                best.insert(
-                    pos,
-                    ShakePeer {
-                        session_pub: e.session_pub.clone(),
-                        endpoint: e.endpoint.clone(),
-                        name: e.name.clone(),
-                        emoji: e.emoji.clone(),
-                        delta_ms,
-                        same_area,
-                    },
-                );
             }
+            let delta_ms = e.at_ms.saturating_sub(req.at_ms);
+            let abs_delta = delta_ms.unsigned_abs();
+            if abs_delta > SHAKE_WINDOW_MS as u64 {
+                continue;
+            }
+            if best.len() == SHAKE_MAX_PEERS {
+                if abs_delta >= best[SHAKE_MAX_PEERS - 1].delta_ms.unsigned_abs() {
+                    continue;
+                }
+                best.pop();
+            }
+            let pos = best
+                .iter()
+                .position(|p| abs_delta < p.delta_ms.unsigned_abs())
+                .unwrap_or(best.len());
+            best.insert(
+                pos,
+                ShakePeer {
+                    session_pub: e.session_pub.clone(),
+                    endpoint: e.endpoint.clone(),
+                    name: e.name.clone(),
+                    emoji: e.emoji.clone(),
+                    delta_ms,
+                },
+            );
         }
 
         Ok(ShakeMatches {
@@ -328,173 +410,133 @@ impl ShakeHub {
     }
 }
 
-fn prune_inner(inner: &mut Inner, server_ms: i64) {
-    inner.buckets.retain(|_, list| {
-        list.retain(|e| e.expires_ms > server_ms);
-        !list.is_empty()
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
 
-    fn req(ch: char, at_ms: i64, name: &str, area: Option<&str>) -> ShakeRequest {
-        ShakeRequest {
-            v: 1,
-            at_ms,
-            session_pub: std::iter::repeat_n(ch, 64).collect(),
-            endpoint: format!("ep-{ch}"),
-            name: name.into(),
-            emoji: "👋".into(),
-            area: area.map(str::to_owned),
-            nonce: None,
+    fn hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            s.push_str(&format!("{b:02x}"));
         }
+        s
+    }
+
+    fn signed_req(
+        ep_sk: &SigningKey,
+        ch: &[u8; 32],
+        pk_byte: u8,
+        at_ms: i64,
+        name: &str,
+        area: &str,
+    ) -> (String, ShakeRequest) {
+        let ep_hex = hex(&ep_sk.verifying_key().to_bytes());
+        let session_pub = [pk_byte; 32];
+        let msg = ownership_message(ch, &session_pub, at_ms, area).expect("msg");
+        let sig = ep_sk.sign(&msg).to_bytes();
+        (
+            ep_hex,
+            ShakeRequest {
+                v: 1,
+                at_ms,
+                session_pub: hex(&session_pub),
+                name: name.into(),
+                emoji: "👋".into(),
+                area: area.into(),
+                sig: hex(&sig),
+            },
+        )
     }
 
     #[test]
-    fn matches_full_ten_second_window_and_dedups_across_buckets() {
+    fn matches_exact_area_only_and_dedups_over_14s() {
         let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-        // 10 s apart spans 2 buckets of 5 s.
-        hub.shake("ip1", req('a', t, "Alice", None), t).expect("alice");
-        let r_edge = hub
-            .shake("ip2", req('b', t + 10_000, "Bob", None), t + 10_000)
-            .expect("bob");
-        assert_eq!(r_edge.peers.len(), 1);
-        assert_eq!(r_edge.peers[0].name, "Alice");
-        assert_eq!(r_edge.peers[0].delta_ms, -10_000);
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_a = SigningKey::from_bytes(&[1u8; 32]);
+        let sk_b = SigningKey::from_bytes(&[2u8; 32]);
+        let sk_c = SigningKey::from_bytes(&[3u8; 32]);
 
-        // Alice shakes again 10 s later: her previous entry across ±2 buckets must be replaced.
+        let (ep_a, req_a) = signed_req(&sk_a, &ch, 0xaa, t, "Alice", "w281z");
+        let (ep_b, req_b) = signed_req(&sk_b, &ch, 0xbb, t + 3_000, "Bob", "w281z");
+        let (ep_c, req_c) = signed_req(&sk_c, &ch, 0xcc, t + 3_000, "Far", "w281y");
+
+        assert!(
+            hub.shake(&ep_a, &ch, "ca", "ip1", req_a, t)
+                .expect("a")
+                .peers
+                .is_empty()
+        );
+        assert!(
+            hub.shake(&ep_c, &ch, "cc", "ip3", req_c, t + 3_000)
+                .expect("c")
+                .peers
+                .is_empty()
+        );
+        let rb = hub.shake(&ep_b, &ch, "cb", "ip2", req_b, t + 3_000).expect("b");
+        assert_eq!(rb.peers.len(), 1);
+        assert_eq!(rb.peers[0].name, "Alice");
+        assert_eq!(rb.peers[0].delta_ms, -3_000);
+
+        // Alice shakes again 14 s later: still only one live entry for Alice.
+        let (_, req_a2) = signed_req(&sk_a, &ch, 0xaa, t + 14_000, "Alice2", "w281z");
         let _ = hub
-            .shake("ip1", req('a', t + 10_000, "Alice2", None), t + 10_000)
-            .expect("alice2");
-        let r_c = hub
-            .shake("ip3", req('c', t + 10_000, "Cara", None), t + 10_000)
-            .expect("cara");
-        let alices: Vec<_> = r_c
-            .peers
-            .iter()
-            .filter(|p| p.session_pub == "a".repeat(64))
-            .collect();
-        assert_eq!(alices.len(), 1);
-        assert_eq!(alices[0].name, "Alice2");
+            .shake(&ep_a, &ch, "ca", "ip1", req_a2, t + 14_000)
+            .expect("a2");
+        assert_eq!(hub.len(), 3);
     }
 
     #[test]
-    fn same_area_sorts_first_and_never_leaks_area() {
+    fn refuses_session_pub_hijacking_and_bad_signature() {
         let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-        hub.shake("ip1", req('a', t, "Far", Some("xxxxx")), t)
-            .expect("far");
-        hub.shake("ip2", req('b', t + 2_000, "Near", Some("w281z")), t + 2_000)
-            .expect("near");
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_victim = SigningKey::from_bytes(&[10u8; 32]);
+        let sk_attacker = SigningKey::from_bytes(&[20u8; 32]);
 
-        let r = hub.shake("ip3", req('c', t, "Me", Some("w281z")), t).expect("me");
-        assert_eq!(r.peers.len(), 2);
-        assert_eq!(r.peers[0].name, "Near");
-        assert!(r.peers[0].same_area);
-        assert_eq!(r.peers[1].name, "Far");
-        assert!(!r.peers[1].same_area);
+        let (ep_v, req_v) = signed_req(&sk_victim, &ch, 0xaa, t, "Victim", "w281z");
+        hub.shake(&ep_v, &ch, "cv", "ip1", req_v, t).expect("victim");
 
-        let json = serde_json::to_string(&r).expect("json");
-        assert!(!json.contains("w281z"));
-        assert!(!json.contains("xxxxx"));
-    }
+        // Attacker signs the victim's session_pub with a different endpoint key.
+        let (ep_x, req_x) = signed_req(&sk_attacker, &ch, 0xaa, t, "Attacker", "w281z");
+        assert_eq!(hub.shake(&ep_x, &ch, "cx", "ip2", req_x, t), Err(CONFLICT));
 
-    #[test]
-    fn cleans_control_and_bidi_chars_in_display_fields() {
-        assert_eq!(clean_display("  A\u{202E}B\u{0007}C  ", MAX_NAME), "ABC");
-        let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-        hub.shake("ip1", req('a', t, "Al\u{202E}ice\x07", None), t)
-            .expect("a");
-        let r = hub.shake("ip2", req('b', t, "Bob", None), t).expect("b");
-        assert_eq!(r.peers[0].name, "Alice");
-    }
-
-    #[test]
-    fn prunes_expired_entries_after_ttl() {
-        let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-        hub.shake("ip1", req('a', t, "Alice", None), t).expect("alice");
-        let after = t + SHAKE_TTL_MS as i64;
-        let r = hub
-            .shake("ip2", req('b', after, "Bob", None), after)
-            .expect("bob");
-        assert!(r.peers.is_empty());
-    }
-
-    #[test]
-    fn enforces_conn_and_shared_ip_rate_limits() {
-        let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-        // Same connection hits limit at 3rd request.
-        assert!(hub.shake_scoped("c1", "wifi", req('a', t, "A", None), t).is_ok());
-        assert!(
-            hub.shake_scoped("c1", "wifi", req('a', t + 100, "A", None), t + 100)
-                .is_ok()
-        );
+        // Tampered area invalidates the signature.
+        let (_, mut bad) = signed_req(&sk_attacker, &ch, 0xbb, t, "Attacker", "w281z");
+        bad.area = "w281y".into();
         assert_eq!(
-            hub.shake_scoped("c1", "wifi", req('a', t + 200, "A", None), t + 200),
-            Err(RATE_LIMITED)
-        );
-
-        // Friends on the same Wi-Fi (different connection keys) can still shake together.
-        assert!(
-            hub.shake_scoped("c2", "wifi", req('b', t + 300, "B", None), t + 300)
-                .is_ok()
-        );
-        assert!(
-            hub.shake_scoped("c3", "wifi", req('c', t + 400, "C", None), t + 400)
-                .is_ok()
-        );
-
-        let later = t + RATE_WINDOW_MS;
-        assert!(
-            hub.shake_scoped("c1", "wifi", req('a', later, "A", None), later)
-                .is_ok()
+            hub.shake(&ep_x, &ch, "cx2", "ip2", bad, t)
+                .expect_err("bad sig")
+                .0,
+            "bad_sig"
         );
     }
 
     #[test]
-    fn caps_endpoint_len_and_total_peers_and_rejects_bad_area() {
+    fn ip_rate_limit_runs_first_and_never_locks_out_others() {
         let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-
-        let mut huge_ep = req('a', t, "A", None);
-        huge_ep.endpoint = "x".repeat(MAX_ENDPOINT_LEN + 1);
-        assert!(hub.shake("k1", huge_ep, t).is_err());
-
-        // Area capped at 5 chars.
-        assert!(hub.shake("k2", req('b', t, "B", Some("w281z1")), t).is_err());
-        assert!(hub.shake("k3", req('c', t, "C", Some("bad-area!")), t).is_err());
-
-        // Fill more than SHAKE_MAX_PEERS from distinct IPs; response is capped at 20.
-        for i in 0..25usize {
-            let mut r = req('0', t + (i as i64) * 100, &format!("U{i}"), None);
-            r.session_pub = format!("{i:064x}");
-            hub.shake_scoped(&format!("c{i}"), &format!("ip{i}"), r, t + (i as i64) * 100)
-                .expect("insert");
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        // One flooding IP sending thousands of distinct conn_keys is cut off at IP_RATE_MAX
+        // without filling conn_rates and locking out a legitimate user on another IP.
+        for i in 0..(MAX_RATE_KEYS + 100) {
+            let sk = SigningKey::from_bytes(&[(i % 250 + 1) as u8; 32]);
+            let (ep, r) = signed_req(&sk, &ch, 0x01, t, "Flood", "w281z");
+            let _ = hub.shake(&ep, &ch, &format!("flood-{i}"), "bad-ip", r, t);
         }
-        let me = hub
-            .shake_scoped("me", "ipme", req('f', t, "Me", None), t)
-            .expect("me");
-        assert_eq!(me.peers.len(), SHAKE_MAX_PEERS);
+        let sk_ok = SigningKey::from_bytes(&[99u8; 32]);
+        let (ep_ok, req_ok) = signed_req(&sk_ok, &ch, 0x99, t, "Friend", "w281z");
+        assert!(hub.shake(&ep_ok, &ch, "good-conn", "good-ip", req_ok, t).is_ok());
     }
 
     #[test]
-    fn rejects_invalid_version_skew_and_pubkey() {
-        let hub = ShakeHub::new();
-        let t = 1_700_000_000_000i64;
-
-        let mut bad_v = req('a', t, "A", None);
-        bad_v.v = 2;
-        assert!(hub.shake("k1", bad_v, t).is_err());
-        assert!(hub.shake("k2", req('b', t + 6_000, "B", None), t).is_err());
-
-        let mut bad_pk = req('d', t, "D", None);
-        bad_pk.session_pub = "not-hex".into();
-        assert!(hub.shake("k4", bad_pk, t).is_err());
+    fn validates_exact_geohash_and_cleans_display_chars() {
+        assert!(valid_area("w281z"));
+        assert!(!valid_area("w281"));
+        assert!(!valid_area("w281zz"));
+        assert!(!valid_area("W281Z"));
+        assert!(!valid_area("w281a"));
+        assert_eq!(clean_display("  A\u{202E}B\x07C  ", MAX_NAME), "ABC");
     }
 }
