@@ -7,7 +7,7 @@
 //! and are never written to disk.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -18,6 +18,8 @@ use tokio::sync::Notify;
 pub const SHAKE_TTL_MS: u64 = 15_000;
 /// Two shakes within ±this many milliseconds match.
 pub const SHAKE_WINDOW_MS: i64 = 10_000;
+/// Minimum allowed `shake_wait` duration (ms).
+pub const SHAKE_WAIT_MIN_MS: u64 = 100;
 /// Maximum allowed clock skew between client `at_ms` and server time (ms).
 pub const SHAKE_MAX_SKEW_MS: i64 = 5_000;
 /// Maximum peers returned in one `shake_matches` response.
@@ -187,6 +189,10 @@ struct Entry {
     area: String,
     at_ms: i64,
     expires_ms: i64,
+    /// Peer `session_pub`s already delivered to this entry (freed on expiry/eviction/replace).
+    delivered: HashSet<String>,
+    /// True once `shake_wait` has been called for this shake (at most one wait per shake).
+    waited: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,10 +221,12 @@ struct Inner {
     entries: HashMap<String, Entry>,
     /// Reverse index enforcing unique `session_pub` across endpoints.
     pub_to_ep: HashMap<String, String>,
+    /// Entries indexed by exact 5-char geohash `area` so scans and wakeups stay local to an area.
+    area_entries: HashMap<String, HashSet<String>>,
+    /// Per-area wakeup channels for `shake_wait` (removed when the last waiter drops).
+    area_notifies: HashMap<String, Arc<Notify>>,
     /// Active `shake_wait` connection keys (at most one wait per connection).
     waiting_conns: HashSet<String>,
-    /// Matches already delivered to `(endpoint_key, peer_session_pub)` so each match is sent once.
-    delivered: HashSet<(String, String)>,
     ip_rates: HashMap<String, RateWindow>,
     conn_rates: HashMap<String, RateWindow>,
 }
@@ -249,19 +257,29 @@ fn check_rate(
     Ok(())
 }
 
-/// Removes expired entries and keeps `pub_to_ep` and `delivered` in sync.
-fn prune_inner(inner: &mut Inner, server_ms: i64) {
-    let mut removed_eps = Vec::new();
-    inner.entries.retain(|ep, e| {
-        let keep = e.expires_ms > server_ms;
-        if !keep {
-            inner.pub_to_ep.remove(&e.session_pub);
-            removed_eps.push(ep.clone());
+/// Removes one entry and keeps `pub_to_ep` and `area_entries` in sync.
+fn remove_entry(inner: &mut Inner, ep_key: &str) -> Option<Entry> {
+    let removed = inner.entries.remove(ep_key)?;
+    inner.pub_to_ep.remove(&removed.session_pub);
+    if let Some(set) = inner.area_entries.get_mut(&removed.area) {
+        set.remove(ep_key);
+        if set.is_empty() {
+            inner.area_entries.remove(&removed.area);
         }
-        keep
-    });
-    if !removed_eps.is_empty() {
-        inner.delivered.retain(|(ep, _)| !removed_eps.contains(ep));
+    }
+    Some(removed)
+}
+
+/// Removes expired entries and keeps `pub_to_ep` and `area_entries` in sync.
+fn prune_inner(inner: &mut Inner, server_ms: i64) {
+    let expired: Vec<String> = inner
+        .entries
+        .iter()
+        .filter(|(_, e)| e.expires_ms <= server_ms)
+        .map(|(ep, _)| ep.clone())
+        .collect();
+    for ep in expired {
+        remove_entry(inner, &ep);
     }
 }
 
@@ -285,9 +303,27 @@ fn evict_heaviest_ip(inner: &mut Inner) {
         .filter(|(_, e)| e.ip_key == heaviest_ip)
         .min_by_key(|(_, e)| e.at_ms)
         .map(|(k, _)| k.clone())
-        && let Some(removed) = inner.entries.remove(&ep)
     {
-        inner.pub_to_ep.remove(&removed.session_pub);
+        remove_entry(inner, &ep);
+    }
+}
+
+/// Releases `waiting_conns` and prunes unused `area_notifies` even when a `shake_wait` future is
+/// dropped early (e.g. client disconnect).
+struct WaitGuard<'a> {
+    hub: &'a ShakeHub,
+    conn_key: String,
+    area: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.hub.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.waiting_conns.remove(&self.conn_key);
+        if Arc::strong_count(&self.notify) == 2 {
+            inner.area_notifies.remove(&self.area);
+        }
     }
 }
 
@@ -295,7 +331,6 @@ fn evict_heaviest_ip(inner: &mut Inner) {
 #[derive(Debug, Default)]
 pub struct ShakeHub {
     inner: Mutex<Inner>,
-    notify: Notify,
 }
 
 impl ShakeHub {
@@ -342,7 +377,7 @@ impl ShakeHub {
         let my_pub = req.session_pub.to_ascii_lowercase();
 
         // 3. Re-lock to prune, enforce uniqueness/caps, insert, and collect immediate matches.
-        let matches = {
+        let (matches, area_notify) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             prune_inner(&mut inner, server_ms);
 
@@ -364,16 +399,14 @@ impl ShakeHub {
                         .filter(|(_, e)| e.ip_key == ip_key)
                         .min_by_key(|(_, e)| e.at_ms)
                         .map(|(k, _)| k.clone())
-                    && let Some(removed) = inner.entries.remove(&old_ep)
                 {
-                    inner.pub_to_ep.remove(&removed.session_pub);
+                    remove_entry(&mut inner, &old_ep);
                 }
                 while inner.entries.len() >= MAX_ENTRIES {
                     evict_heaviest_ip(&mut inner);
                 }
-            } else if let Some(prev) = inner.entries.remove(&ep_key) {
-                inner.pub_to_ep.remove(&prev.session_pub);
-                inner.delivered.retain(|(ep, _)| ep != &ep_key);
+            } else {
+                remove_entry(&mut inner, &ep_key);
             }
 
             let entry = Entry {
@@ -385,20 +418,32 @@ impl ShakeHub {
                 area: req.area.clone(),
                 at_ms: req.at_ms,
                 expires_ms: server_ms.saturating_add(SHAKE_TTL_MS as i64),
+                delivered: HashSet::new(),
+                waited: false,
             };
             inner.pub_to_ep.insert(my_pub.clone(), ep_key.clone());
+            inner
+                .area_entries
+                .entry(req.area.clone())
+                .or_default()
+                .insert(ep_key.clone());
             inner.entries.insert(ep_key.clone(), entry);
 
-            collect_matches(&mut inner, &ep_key, server_ms)
+            let matches = collect_matches(&mut inner, &ep_key, server_ms);
+            let notify = inner.area_notifies.get(&req.area).cloned();
+            (matches, notify)
         };
-        // Wake any peer already parked inside `shake_wait`.
-        self.notify.notify_waiters();
+        // Wake only waiters parked in this exact area.
+        if let Some(notify) = area_notify {
+            notify.notify_waiters();
+        }
         Ok(matches)
     }
 
-    /// Waits up to `wait_ms` (capped at 10 s) for a new match for `endpoint_hex` on `conn_key`.
-    /// Each match is delivered at most once per side, at most one wait runs per connection, and the
-    /// wait ends immediately if the entry expires or disappears.
+    /// Waits up to `wait_ms` (clamped to [`SHAKE_WAIT_MIN_MS`]..=[`SHAKE_WINDOW_MS`]) for a new
+    /// match for `endpoint_hex` on `conn_key`. At most one wait is allowed per accepted `shake`,
+    /// at most one active wait runs per connection, each match is delivered at most once per side,
+    /// and the wait ends immediately if the entry expires or disappears.
     pub async fn shake_wait<F>(
         &self,
         endpoint_hex: &str,
@@ -410,19 +455,48 @@ impl ShakeHub {
         F: Fn() -> i64,
     {
         let ep_key = endpoint_hex.to_ascii_lowercase();
-        let wait = Duration::from_millis(wait_ms.min(SHAKE_WINDOW_MS as u64));
+        let wait = Duration::from_millis(wait_ms.clamp(SHAKE_WAIT_MIN_MS, SHAKE_WINDOW_MS as u64));
         let deadline = tokio::time::Instant::now() + wait;
-        {
+        let (area, notify) = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let now = now_ms();
+            prune_inner(&mut inner, now);
+            let area = {
+                let Some(entry) = inner.entries.get_mut(&ep_key) else {
+                    return Err(Refused("no_shake", "no active shake entry"));
+                };
+                if entry.waited {
+                    return Err(Refused("already_waited", "one shake_wait per shake"));
+                }
+                entry.area.clone()
+            };
             if !inner.waiting_conns.insert(conn_key.to_owned()) {
                 return Err(Refused("already_waiting", "one shake_wait per connection"));
             }
-        }
+            if let Some(entry) = inner.entries.get_mut(&ep_key) {
+                entry.waited = true;
+            }
+            let notify = inner
+                .area_notifies
+                .entry(area.clone())
+                .or_insert_with(|| Arc::new(Notify::new()))
+                .clone();
+            (area, notify)
+        };
+        let _guard = WaitGuard {
+            hub: self,
+            conn_key: conn_key.to_owned(),
+            area,
+            notify,
+        };
         let result = loop {
-            let notified = self.notify.notified();
+            let notified = _guard.notify.notified();
+            tokio::pin!(notified);
             let now = now_ms();
             let (found, has_entry) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                // Register this waiter before releasing the lock so no wakeup can be missed.
+                notified.as_mut().enable();
                 prune_inner(&mut inner, now);
                 if !inner.entries.contains_key(&ep_key) {
                     (
@@ -450,62 +524,67 @@ impl ShakeHub {
             }
             let _ = tokio::time::timeout(remain, notified).await;
         };
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .waiting_conns
-            .remove(conn_key);
         Ok(result)
     }
 }
 
 fn collect_matches(inner: &mut Inner, ep_key: &str, server_ms: i64) -> ShakeMatches {
-    let Some(me) = inner.entries.get(ep_key).cloned() else {
+    let Some(me) = inner.entries.get(ep_key) else {
         return ShakeMatches {
             at_ms: server_ms,
             ttl_ms: SHAKE_TTL_MS,
             peers: Vec::new(),
         };
     };
+    let my_pub = me.session_pub.clone();
+    let my_area = me.area.clone();
+    let my_at_ms = me.at_ms;
     let mut best: Vec<ShakePeer> = Vec::with_capacity(SHAKE_MAX_PEERS);
-    for e in inner.entries.values() {
-        if e.session_pub == me.session_pub || e.area != me.area || e.expires_ms <= server_ms {
-            continue;
-        }
-        if inner
-            .delivered
-            .contains(&(ep_key.to_owned(), e.session_pub.clone()))
-        {
-            continue;
-        }
-        let delta_ms = e.at_ms.saturating_sub(me.at_ms);
-        let abs_delta = delta_ms.unsigned_abs();
-        if abs_delta > SHAKE_WINDOW_MS as u64 {
-            continue;
-        }
-        if best.len() == SHAKE_MAX_PEERS {
-            if abs_delta >= best[SHAKE_MAX_PEERS - 1].delta_ms.unsigned_abs() {
+    if let Some(area_eps) = inner.area_entries.get(&my_area) {
+        for peer_ep in area_eps {
+            if peer_ep == ep_key {
                 continue;
             }
-            best.pop();
+            let Some(e) = inner.entries.get(peer_ep) else {
+                continue;
+            };
+            if e.session_pub == my_pub || e.expires_ms <= server_ms {
+                continue;
+            }
+            if me.delivered.contains(&e.session_pub) {
+                continue;
+            }
+            let delta_ms = e.at_ms.saturating_sub(my_at_ms);
+            let abs_delta = delta_ms.unsigned_abs();
+            if abs_delta > SHAKE_WINDOW_MS as u64 {
+                continue;
+            }
+            if best.len() == SHAKE_MAX_PEERS {
+                if abs_delta >= best[SHAKE_MAX_PEERS - 1].delta_ms.unsigned_abs() {
+                    continue;
+                }
+                best.pop();
+            }
+            let pos = best
+                .iter()
+                .position(|p| abs_delta < p.delta_ms.unsigned_abs())
+                .unwrap_or(best.len());
+            best.insert(
+                pos,
+                ShakePeer {
+                    session_pub: e.session_pub.clone(),
+                    endpoint: e.endpoint.clone(),
+                    name: e.name.clone(),
+                    emoji: e.emoji.clone(),
+                    delta_ms,
+                },
+            );
         }
-        let pos = best
-            .iter()
-            .position(|p| abs_delta < p.delta_ms.unsigned_abs())
-            .unwrap_or(best.len());
-        best.insert(
-            pos,
-            ShakePeer {
-                session_pub: e.session_pub.clone(),
-                endpoint: e.endpoint.clone(),
-                name: e.name.clone(),
-                emoji: e.emoji.clone(),
-                delta_ms,
-            },
-        );
     }
-    for p in &best {
-        inner.delivered.insert((ep_key.to_owned(), p.session_pub.clone()));
+    if let Some(me_mut) = inner.entries.get_mut(ep_key) {
+        for p in &best {
+            me_mut.delivered.insert(p.session_pub.clone());
+        }
     }
     ShakeMatches {
         at_ms: server_ms,
@@ -676,11 +755,121 @@ mod tests {
         assert_eq!(wa.peers.len(), 1);
         assert_eq!(wa.peers[0].name, "Bob");
 
-        // Second wait sees no duplicate match and settles quickly.
-        let wa2 = hub
-            .shake_wait(&ep_a, "ca", 100, move || t + 1_000)
-            .await
-            .expect("wait2");
-        assert!(wa2.peers.is_empty());
+        // Second wait on the same shake is refused.
+        let wa2 = hub.shake_wait(&ep_a, "ca", 100, move || t + 1_000).await;
+        assert_eq!(wa2.expect_err("second wait").0, "already_waited");
+    }
+
+    #[tokio::test]
+    async fn shake_in_other_area_does_not_wake_waiter() {
+        let hub = std::sync::Arc::new(ShakeHub::new());
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_a = SigningKey::from_bytes(&[1u8; 32]);
+        let sk_b = SigningKey::from_bytes(&[2u8; 32]);
+
+        let (ep_a, req_a) = signed_req(&sk_a, &ch, 0xaa, t, "Alice", "w281z");
+        let (ep_b, req_b) = signed_req(&sk_b, &ch, 0xbb, t, "Other", "w281y");
+
+        hub.shake(&ep_a, &ch, "ca", "ip1", req_a, t).expect("a");
+
+        // Trigger a shake in a different area; Alice's area notify must not be signaled.
+        let start = tokio::time::Instant::now();
+        let hub_w = hub.clone();
+        let ep_a_w = ep_a.clone();
+        let waiter = tokio::spawn(async move { hub_w.shake_wait(&ep_a_w, "ca", 150, move || t).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.shake(&ep_b, &ch, "cb", "ip2", req_b, t).expect("b");
+
+        let wa = waiter.await.expect("join").expect("wait ok");
+        assert!(wa.peers.is_empty());
+        assert!(start.elapsed() >= Duration::from_millis(120));
+    }
+
+    #[tokio::test]
+    async fn dropped_wait_releases_conn_key_and_notify() {
+        let hub = std::sync::Arc::new(ShakeHub::new());
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_a = SigningKey::from_bytes(&[1u8; 32]);
+        let (ep_a, req_a) = signed_req(&sk_a, &ch, 0xaa, t, "Alice", "w281z");
+        hub.shake(&ep_a, &ch, "ca", "ip1", req_a, t).expect("a");
+
+        {
+            let fut = hub.shake_wait(&ep_a, "ca", 5_000, move || t);
+            let _ = tokio::time::timeout(Duration::from_millis(20), fut).await;
+        }
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert!(inner.waiting_conns.is_empty());
+            assert!(inner.area_notifies.is_empty());
+        }
+
+        // After a fresh shake, the same connection key can wait again.
+        let (_, req_a2) = signed_req(&sk_a, &ch, 0xaa, t + 1_000, "Alice", "w281z");
+        hub.shake(&ep_a, &ch, "ca", "ip1", req_a2, t + 1_000).expect("a2");
+        let res = hub.shake_wait(&ep_a, "ca", 100, move || t + 1_000).await;
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn eviction_and_expiry_leave_no_stale_indexes() {
+        let hub = ShakeHub::new();
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+
+        // Fill one IP past MAX_ENTRIES_PER_IP across multiple rounds so evictions happen.
+        for round in 0..4i64 {
+            let now = t + round * 10_000;
+            for i in 0..20u8 {
+                let seed = round as u8 * 30 + i + 1;
+                let sk = SigningKey::from_bytes(&[seed; 32]);
+                let (ep, req) = signed_req(&sk, &ch, seed, now, "User", "w281z");
+                let _ = hub.shake(&ep, &ch, &format!("c-{round}-{i}"), "ip1", req, now);
+            }
+        }
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert!(inner.entries.len() <= MAX_ENTRIES_PER_IP);
+            assert_eq!(inner.pub_to_ep.len(), inner.entries.len());
+            let indexed: usize = inner.area_entries.values().map(HashSet::len).sum();
+            assert_eq!(indexed, inner.entries.len());
+        }
+
+        // After TTL passes, everything is gone.
+        hub.prune(t + 4 * 10_000 + SHAKE_TTL_MS as i64);
+        let inner = hub.inner.lock().unwrap();
+        assert!(inner.entries.is_empty());
+        assert!(inner.pub_to_ep.is_empty());
+        assert!(inner.area_entries.is_empty());
+        assert!(inner.area_notifies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_and_unshaken_waits_are_refused() {
+        let hub = ShakeHub::new();
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_a = SigningKey::from_bytes(&[1u8; 32]);
+        let (ep_a, req_a) = signed_req(&sk_a, &ch, 0xaa, t, "Alice", "w281z");
+
+        // Waiting without an active shake is refused.
+        assert_eq!(
+            hub.shake_wait(&ep_a, "ca", 0, move || t)
+                .await
+                .expect_err("unshaken")
+                .0,
+            "no_shake"
+        );
+
+        hub.shake(&ep_a, &ch, "ca", "ip1", req_a, t).expect("a");
+        assert!(hub.shake_wait(&ep_a, "ca", 0, move || t).await.is_ok());
+        assert_eq!(
+            hub.shake_wait(&ep_a, "ca", 0, move || t)
+                .await
+                .expect_err("repeat")
+                .0,
+            "already_waited"
+        );
     }
 }
