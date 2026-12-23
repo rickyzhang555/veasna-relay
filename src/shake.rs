@@ -6,11 +6,13 @@
 //! geohash `area`. Entries live **in memory only** for [`SHAKE_TTL_MS`] (15 s), are never logged,
 //! and are never written to disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 /// How long shake entries stay in memory (ms).
 pub const SHAKE_TTL_MS: u64 = 15_000;
@@ -213,6 +215,10 @@ struct Inner {
     entries: HashMap<String, Entry>,
     /// Reverse index enforcing unique `session_pub` across endpoints.
     pub_to_ep: HashMap<String, String>,
+    /// Active `shake_wait` connection keys (at most one wait per connection).
+    waiting_conns: HashSet<String>,
+    /// Matches already delivered to `(endpoint_key, peer_session_pub)` so each match is sent once.
+    delivered: HashSet<(String, String)>,
     ip_rates: HashMap<String, RateWindow>,
     conn_rates: HashMap<String, RateWindow>,
 }
@@ -243,15 +249,20 @@ fn check_rate(
     Ok(())
 }
 
-/// Removes expired entries and keeps `pub_to_ep` in sync.
+/// Removes expired entries and keeps `pub_to_ep` and `delivered` in sync.
 fn prune_inner(inner: &mut Inner, server_ms: i64) {
-    inner.entries.retain(|_, e| {
+    let mut removed_eps = Vec::new();
+    inner.entries.retain(|ep, e| {
         let keep = e.expires_ms > server_ms;
         if !keep {
             inner.pub_to_ep.remove(&e.session_pub);
+            removed_eps.push(ep.clone());
         }
         keep
     });
+    if !removed_eps.is_empty() {
+        inner.delivered.retain(|(ep, _)| !removed_eps.contains(ep));
+    }
 }
 
 /// Evicts the oldest entry from the IP holding the most live entries so a single address cannot
@@ -284,6 +295,7 @@ fn evict_heaviest_ip(inner: &mut Inner) {
 #[derive(Debug, Default)]
 pub struct ShakeHub {
     inner: Mutex<Inner>,
+    notify: Notify,
 }
 
 impl ShakeHub {
@@ -318,95 +330,187 @@ impl ShakeHub {
         req: ShakeRequest,
         server_ms: i64,
     ) -> Result<ShakeMatches, Refused> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        // Check IP limit FIRST so a flooding IP never allocates slots in `conn_rates`.
-        check_rate(&mut inner.ip_rates, ip_key, server_ms, IP_RATE_MAX)?;
-        check_rate(&mut inner.conn_rates, conn_key, server_ms, CONN_RATE_MAX)?;
+        // 1. Check rate limits under the lock (IP first so flooding never fills `conn_rates`).
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            check_rate(&mut inner.ip_rates, ip_key, server_ms, IP_RATE_MAX)?;
+            check_rate(&mut inner.conn_rates, conn_key, server_ms, CONN_RATE_MAX)?;
+        }
 
+        // 2. Verify Ed25519 ownership signature outside the lock so other shakes never wait.
         let (_, ep_key) = verify_req(endpoint_hex, challenge, &req, server_ms)?;
         let my_pub = req.session_pub.to_ascii_lowercase();
-        prune_inner(&mut inner, server_ms);
 
-        // Refuse session_pub hijacking: another live endpoint already holds this session_pub.
-        if let Some(holder) = inner.pub_to_ep.get(&my_pub)
-            && holder != &ep_key
-        {
-            return Err(CONFLICT);
-        }
+        // 3. Re-lock to prune, enforce uniqueness/caps, insert, and collect immediate matches.
+        let matches = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            prune_inner(&mut inner, server_ms);
 
-        // Enforce per-IP cap by evicting this IP's oldest entry only when adding a brand-new endpoint.
-        let replacing = inner.entries.contains_key(&ep_key);
-        if !replacing {
-            let per_ip = inner.entries.values().filter(|e| e.ip_key == ip_key).count();
-            if per_ip >= MAX_ENTRIES_PER_IP
-                && let Some(old_ep) = inner
-                    .entries
-                    .iter()
-                    .filter(|(_, e)| e.ip_key == ip_key)
-                    .min_by_key(|(_, e)| e.at_ms)
-                    .map(|(k, _)| k.clone())
-                && let Some(removed) = inner.entries.remove(&old_ep)
+            // Refuse session_pub hijacking: another live endpoint already holds this session_pub.
+            if let Some(holder) = inner.pub_to_ep.get(&my_pub)
+                && holder != &ep_key
             {
-                inner.pub_to_ep.remove(&removed.session_pub);
+                return Err(CONFLICT);
             }
-            while inner.entries.len() >= MAX_ENTRIES {
-                evict_heaviest_ip(&mut inner);
-            }
-        } else if let Some(prev) = inner.entries.remove(&ep_key) {
-            inner.pub_to_ep.remove(&prev.session_pub);
-        }
 
-        let entry = Entry {
-            session_pub: my_pub.clone(),
-            endpoint: ep_key.clone(),
-            ip_key: ip_key.to_owned(),
-            name: clean_display(&req.name, MAX_NAME),
-            emoji: clean_display(&req.emoji, MAX_EMOJI),
-            area: req.area.clone(),
-            at_ms: req.at_ms,
-            expires_ms: server_ms.saturating_add(SHAKE_TTL_MS as i64),
-        };
-        inner.pub_to_ep.insert(my_pub.clone(), ep_key.clone());
-        inner.entries.insert(ep_key, entry);
-
-        // Keep only the closest SHAKE_MAX_PEERS exact same-area matches while scanning.
-        let mut best: Vec<ShakePeer> = Vec::with_capacity(SHAKE_MAX_PEERS);
-        for e in inner.entries.values() {
-            if e.session_pub == my_pub || e.area != req.area || e.expires_ms <= server_ms {
-                continue;
-            }
-            let delta_ms = e.at_ms.saturating_sub(req.at_ms);
-            let abs_delta = delta_ms.unsigned_abs();
-            if abs_delta > SHAKE_WINDOW_MS as u64 {
-                continue;
-            }
-            if best.len() == SHAKE_MAX_PEERS {
-                if abs_delta >= best[SHAKE_MAX_PEERS - 1].delta_ms.unsigned_abs() {
-                    continue;
+            // Enforce per-IP cap by evicting this IP's oldest entry only when adding a new endpoint.
+            let replacing = inner.entries.contains_key(&ep_key);
+            if !replacing {
+                let per_ip = inner.entries.values().filter(|e| e.ip_key == ip_key).count();
+                if per_ip >= MAX_ENTRIES_PER_IP
+                    && let Some(old_ep) = inner
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.ip_key == ip_key)
+                        .min_by_key(|(_, e)| e.at_ms)
+                        .map(|(k, _)| k.clone())
+                    && let Some(removed) = inner.entries.remove(&old_ep)
+                {
+                    inner.pub_to_ep.remove(&removed.session_pub);
                 }
-                best.pop();
+                while inner.entries.len() >= MAX_ENTRIES {
+                    evict_heaviest_ip(&mut inner);
+                }
+            } else if let Some(prev) = inner.entries.remove(&ep_key) {
+                inner.pub_to_ep.remove(&prev.session_pub);
+                inner.delivered.retain(|(ep, _)| ep != &ep_key);
             }
-            let pos = best
-                .iter()
-                .position(|p| abs_delta < p.delta_ms.unsigned_abs())
-                .unwrap_or(best.len());
-            best.insert(
-                pos,
-                ShakePeer {
-                    session_pub: e.session_pub.clone(),
-                    endpoint: e.endpoint.clone(),
-                    name: e.name.clone(),
-                    emoji: e.emoji.clone(),
-                    delta_ms,
-                },
-            );
-        }
 
-        Ok(ShakeMatches {
+            let entry = Entry {
+                session_pub: my_pub.clone(),
+                endpoint: ep_key.clone(),
+                ip_key: ip_key.to_owned(),
+                name: clean_display(&req.name, MAX_NAME),
+                emoji: clean_display(&req.emoji, MAX_EMOJI),
+                area: req.area.clone(),
+                at_ms: req.at_ms,
+                expires_ms: server_ms.saturating_add(SHAKE_TTL_MS as i64),
+            };
+            inner.pub_to_ep.insert(my_pub.clone(), ep_key.clone());
+            inner.entries.insert(ep_key.clone(), entry);
+
+            collect_matches(&mut inner, &ep_key, server_ms)
+        };
+        // Wake any peer already parked inside `shake_wait`.
+        self.notify.notify_waiters();
+        Ok(matches)
+    }
+
+    /// Waits up to `wait_ms` (capped at 10 s) for a new match for `endpoint_hex` on `conn_key`.
+    /// Each match is delivered at most once per side, at most one wait runs per connection, and the
+    /// wait ends immediately if the entry expires or disappears.
+    pub async fn shake_wait<F>(
+        &self,
+        endpoint_hex: &str,
+        conn_key: &str,
+        wait_ms: u64,
+        now_ms: F,
+    ) -> Result<ShakeMatches, Refused>
+    where
+        F: Fn() -> i64,
+    {
+        let ep_key = endpoint_hex.to_ascii_lowercase();
+        let wait = Duration::from_millis(wait_ms.min(SHAKE_WINDOW_MS as u64));
+        let deadline = tokio::time::Instant::now() + wait;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !inner.waiting_conns.insert(conn_key.to_owned()) {
+                return Err(Refused("already_waiting", "one shake_wait per connection"));
+            }
+        }
+        let result = loop {
+            let notified = self.notify.notified();
+            let now = now_ms();
+            let (found, has_entry) = {
+                let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                prune_inner(&mut inner, now);
+                if !inner.entries.contains_key(&ep_key) {
+                    (
+                        ShakeMatches {
+                            at_ms: now,
+                            ttl_ms: SHAKE_TTL_MS,
+                            peers: Vec::new(),
+                        },
+                        false,
+                    )
+                } else {
+                    (collect_matches(&mut inner, &ep_key, now), true)
+                }
+            };
+            if !has_entry || !found.peers.is_empty() {
+                break found;
+            }
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break ShakeMatches {
+                    at_ms: now,
+                    ttl_ms: SHAKE_TTL_MS,
+                    peers: Vec::new(),
+                };
+            }
+            let _ = tokio::time::timeout(remain, notified).await;
+        };
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .waiting_conns
+            .remove(conn_key);
+        Ok(result)
+    }
+}
+
+fn collect_matches(inner: &mut Inner, ep_key: &str, server_ms: i64) -> ShakeMatches {
+    let Some(me) = inner.entries.get(ep_key).cloned() else {
+        return ShakeMatches {
             at_ms: server_ms,
             ttl_ms: SHAKE_TTL_MS,
-            peers: best,
-        })
+            peers: Vec::new(),
+        };
+    };
+    let mut best: Vec<ShakePeer> = Vec::with_capacity(SHAKE_MAX_PEERS);
+    for e in inner.entries.values() {
+        if e.session_pub == me.session_pub || e.area != me.area || e.expires_ms <= server_ms {
+            continue;
+        }
+        if inner
+            .delivered
+            .contains(&(ep_key.to_owned(), e.session_pub.clone()))
+        {
+            continue;
+        }
+        let delta_ms = e.at_ms.saturating_sub(me.at_ms);
+        let abs_delta = delta_ms.unsigned_abs();
+        if abs_delta > SHAKE_WINDOW_MS as u64 {
+            continue;
+        }
+        if best.len() == SHAKE_MAX_PEERS {
+            if abs_delta >= best[SHAKE_MAX_PEERS - 1].delta_ms.unsigned_abs() {
+                continue;
+            }
+            best.pop();
+        }
+        let pos = best
+            .iter()
+            .position(|p| abs_delta < p.delta_ms.unsigned_abs())
+            .unwrap_or(best.len());
+        best.insert(
+            pos,
+            ShakePeer {
+                session_pub: e.session_pub.clone(),
+                endpoint: e.endpoint.clone(),
+                name: e.name.clone(),
+                emoji: e.emoji.clone(),
+                delta_ms,
+            },
+        );
+    }
+    for p in &best {
+        inner.delivered.insert((ep_key.to_owned(), p.session_pub.clone()));
+    }
+    ShakeMatches {
+        at_ms: server_ms,
+        ttl_ms: SHAKE_TTL_MS,
+        peers: best,
     }
 }
 
@@ -538,5 +642,45 @@ mod tests {
         assert!(!valid_area("W281Z"));
         assert!(!valid_area("w281a"));
         assert_eq!(clean_display("  A\u{202E}B\x07C  ", MAX_NAME), "ABC");
+    }
+
+    #[tokio::test]
+    async fn shake_wait_delivers_match_once_and_settles() {
+        let hub = std::sync::Arc::new(ShakeHub::new());
+        let ch = [0x22u8; 32];
+        let t = 1_767_225_600_000i64;
+        let sk_a = SigningKey::from_bytes(&[1u8; 32]);
+        let sk_b = SigningKey::from_bytes(&[2u8; 32]);
+
+        let (ep_a, req_a) = signed_req(&sk_a, &ch, 0xaa, t, "Alice", "w281z");
+        let (ep_b, req_b) = signed_req(&sk_b, &ch, 0xbb, t + 1_000, "Bob", "w281z");
+
+        assert!(
+            hub.shake(&ep_a, &ch, "ca", "ip1", req_a, t)
+                .expect("a")
+                .peers
+                .is_empty()
+        );
+
+        let hub_w = hub.clone();
+        let ep_a_w = ep_a.clone();
+        let waiter =
+            tokio::spawn(async move { hub_w.shake_wait(&ep_a_w, "ca", 2_000, move || t + 1_000).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rb = hub.shake(&ep_b, &ch, "cb", "ip2", req_b, t + 1_000).expect("b");
+        assert_eq!(rb.peers.len(), 1);
+        assert_eq!(rb.peers[0].name, "Alice");
+
+        let wa = waiter.await.expect("join").expect("wait ok");
+        assert_eq!(wa.peers.len(), 1);
+        assert_eq!(wa.peers[0].name, "Bob");
+
+        // Second wait sees no duplicate match and settles quickly.
+        let wa2 = hub
+            .shake_wait(&ep_a, "ca", 100, move || t + 1_000)
+            .await
+            .expect("wait2");
+        assert!(wa2.peers.is_empty());
     }
 }
